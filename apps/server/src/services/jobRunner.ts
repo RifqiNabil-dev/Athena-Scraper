@@ -1,0 +1,318 @@
+import { EventEmitter } from 'node:events';
+import { eq } from 'drizzle-orm';
+import { db, rawPosts, scrapeJobs, sqlite, type ScrapeJob } from '../db/index.js';
+import {
+  scrapePlayStore,
+  type PlayStoreScrapeOptions,
+} from '../scrapers/playstore.js';
+import {
+  buildRedditSearchQuery,
+  parseSubreddits,
+  scrapeReddit,
+  type RedditScrapeOptions,
+} from '../scrapers/reddit.js';
+import type {
+  LogLevel,
+  NormalizedRawPost,
+  ScrapeSource,
+} from '../scrapers/types.js';
+
+export interface PlayStoreJobInput
+  extends Omit<PlayStoreScrapeOptions, 'onLog'> {
+  source: 'playstore';
+}
+
+export interface RedditJobInput extends Omit<RedditScrapeOptions, 'onLog'> {
+  source: 'reddit';
+}
+
+export type RunJobInput = PlayStoreJobInput | RedditJobInput;
+
+export interface JobLogEntry {
+  id: number;
+  jobId: number | null;
+  source: string;
+  level: LogLevel;
+  message: string;
+  timestamp: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface JobStatusPayload {
+  jobId: number;
+  source: ScrapeSource;
+  status: 'running' | 'completed' | 'failed';
+  items_found: number;
+  inserted_count?: number;
+  duplicate_count?: number;
+  error?: string;
+  finished_at: string | null;
+}
+
+const MAX_GLOBAL_LOGS = 300;
+const MAX_TRACKED_JOBS = 100;
+const MAX_LOGS_PER_JOB = 500;
+
+export const jobEvents = new EventEmitter();
+jobEvents.setMaxListeners(100);
+
+let logSeq = 0;
+const globalLogs: JobLogEntry[] = [];
+const perJobLogs = new Map<number, JobLogEntry[]>();
+
+export function emitJobLog(
+  jobId: number | null,
+  source: string,
+  message: string,
+  level: LogLevel = 'info',
+  meta?: Record<string, unknown>
+): JobLogEntry {
+  const entry: JobLogEntry = {
+    id: ++logSeq,
+    jobId,
+    source,
+    level,
+    message,
+    timestamp: new Date().toISOString(),
+    ...(meta ? { meta } : {}),
+  };
+
+  globalLogs.push(entry);
+  if (globalLogs.length > MAX_GLOBAL_LOGS) {
+    globalLogs.splice(0, globalLogs.length - MAX_GLOBAL_LOGS);
+  }
+
+  if (jobId !== null) {
+    let list = perJobLogs.get(jobId);
+    if (!list) {
+      list = [];
+      perJobLogs.set(jobId, list);
+      if (perJobLogs.size > MAX_TRACKED_JOBS) {
+        const oldestKey = perJobLogs.keys().next().value;
+        if (oldestKey !== undefined) {
+          perJobLogs.delete(oldestKey);
+        }
+      }
+    }
+    list.push(entry);
+    if (list.length > MAX_LOGS_PER_JOB) {
+      list.splice(0, list.length - MAX_LOGS_PER_JOB);
+    }
+    jobEvents.emit(`job:${jobId}:log`, entry);
+  }
+
+  jobEvents.emit('global:log', entry);
+  console.log(`[job#${jobId ?? 'sys'}][${source}][${level}] ${message}`);
+  return entry;
+}
+
+export function emitJobStatus(payload: JobStatusPayload): void {
+  jobEvents.emit(`job:${payload.jobId}:status`, payload);
+  jobEvents.emit('global:status', payload);
+}
+
+export function getJobLogs(jobId: number): JobLogEntry[] {
+  return [...(perJobLogs.get(jobId) ?? [])];
+}
+
+export function getGlobalLogs(limit = 50): JobLogEntry[] {
+  if (limit <= 0) return [];
+  return globalLogs.slice(-limit);
+}
+
+function formatQueryOrTarget(input: RunJobInput): string {
+  if (input.source === 'playstore') {
+    const cleanTarget = input.target.trim();
+    return input.mode === 'search' ? `search:${cleanTarget}` : cleanTarget;
+  }
+
+  const subs = parseSubreddits(input.subreddits);
+  const query = buildRedditSearchQuery(input.keywords, input.query);
+  const parts: string[] = [];
+  if (subs.length > 0) parts.push(`r/${subs.join(',')}`);
+  if (query) parts.push(query);
+  return parts.join(' | ') || 'reddit';
+}
+
+function saveRawPostsWithDedupe(
+  jobId: number,
+  source: ScrapeSource,
+  items: NormalizedRawPost[]
+): { insertedCount: number; duplicateCount: number } {
+  if (items.length === 0) {
+    return { insertedCount: 0, duplicateCount: 0 };
+  }
+
+  const insertTx = sqlite.transaction((batch: NormalizedRawPost[]) => {
+    let changes = 0;
+    const chunkSize = 100;
+    for (let i = 0; i < batch.length; i += chunkSize) {
+      const chunk = batch.slice(i, i + chunkSize).map((item) => ({
+        job_id: jobId,
+        source,
+        external_id: item.external_id,
+        url: item.url,
+        content: item.content,
+        rating_or_score: item.rating_or_score,
+        posted_at: item.posted_at,
+        is_analyzed: false,
+      }));
+
+      const res = db
+        .insert(rawPosts)
+        .values(chunk)
+        .onConflictDoNothing({ target: [rawPosts.source, rawPosts.external_id] })
+        .run();
+
+      changes += res.changes;
+    }
+    return changes;
+  });
+
+  const insertedCount = insertTx(items);
+  return {
+    insertedCount,
+    duplicateCount: items.length - insertedCount,
+  };
+}
+
+export function startScrapeJob(input: RunJobInput): ScrapeJob {
+  const queryOrTarget = formatQueryOrTarget(input);
+  const createdAt = new Date().toISOString();
+
+  const job = db
+    .insert(scrapeJobs)
+    .values({
+      source: input.source,
+      query_or_target: queryOrTarget,
+      status: 'running',
+      items_found: 0,
+      created_at: createdAt,
+      finished_at: null,
+    })
+    .returning()
+    .get();
+
+  emitJobLog(
+    job.id,
+    input.source,
+    `Job #${job.id} started (${input.source}: ${queryOrTarget})`,
+    'info'
+  );
+  emitJobStatus({
+    jobId: job.id,
+    source: input.source,
+    status: 'running',
+    items_found: 0,
+    finished_at: null,
+  });
+
+  void runJobInBackground(job.id, input);
+
+  return job;
+}
+
+async function runJobInBackground(
+  jobId: number,
+  input: RunJobInput
+): Promise<void> {
+  const onLog = (
+    message: string,
+    level: LogLevel = 'info',
+    meta?: Record<string, unknown>
+  ) => {
+    emitJobLog(jobId, input.source, message, level, meta);
+  };
+
+  try {
+    let items: NormalizedRawPost[];
+    if (input.source === 'playstore') {
+      items = await scrapePlayStore({
+        target: input.target,
+        mode: input.mode,
+        lang: input.lang,
+        country: input.country,
+        minRating: input.minRating,
+        maxRating: input.maxRating,
+        ratings: input.ratings,
+        maxItems: input.maxItems,
+        maxApps: input.maxApps,
+        onLog,
+      });
+    } else {
+      items = await scrapeReddit({
+        subreddits: input.subreddits,
+        keywords: input.keywords,
+        query: input.query,
+        sort: input.sort,
+        timeFilter: input.timeFilter,
+        maxItems: input.maxItems,
+        userAgent: input.userAgent,
+        onLog,
+      });
+    }
+
+    const { insertedCount, duplicateCount } = saveRawPostsWithDedupe(
+      jobId,
+      input.source,
+      items
+    );
+
+    const finishedAt = new Date().toISOString();
+    db.update(scrapeJobs)
+      .set({
+        status: 'completed',
+        items_found: items.length,
+        finished_at: finishedAt,
+      })
+      .where(eq(scrapeJobs.id, jobId))
+      .run();
+
+    emitJobLog(
+      jobId,
+      input.source,
+      `Job #${jobId} completed: ${items.length} found, ${insertedCount} new inserted, ${duplicateCount} duplicates skipped`,
+      'success',
+      {
+        items_found: items.length,
+        inserted_count: insertedCount,
+        duplicate_count: duplicateCount,
+      }
+    );
+
+    emitJobStatus({
+      jobId,
+      source: input.source,
+      status: 'completed',
+      items_found: items.length,
+      inserted_count: insertedCount,
+      duplicate_count: duplicateCount,
+      finished_at: finishedAt,
+    });
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    const finishedAt = new Date().toISOString();
+
+    try {
+      db.update(scrapeJobs)
+        .set({
+          status: 'failed',
+          finished_at: finishedAt,
+        })
+        .where(eq(scrapeJobs.id, jobId))
+        .run();
+    } catch (dbErr) {
+      console.error(`[job#${jobId}] Failed to update scrape_jobs status:`, dbErr);
+    }
+
+    emitJobLog(jobId, input.source, `Job #${jobId} failed: ${errorMessage}`, 'error');
+    emitJobStatus({
+      jobId,
+      source: input.source,
+      status: 'failed',
+      items_found: 0,
+      error: errorMessage,
+      finished_at: finishedAt,
+    });
+  }
+}

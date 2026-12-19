@@ -12,7 +12,8 @@
     "dev:web": "npm --workspace=apps/web run dev",
     "build": "npm --workspace=apps/server run build && npm --workspace=apps/web run build",
     "typecheck": "npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck",
-    "start": "npm --workspace=apps/server run start"
+    "start": "npm --workspace=apps/server run start",
+    "smoke:phase2": "npm --workspace=apps/server run smoke:phase2"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

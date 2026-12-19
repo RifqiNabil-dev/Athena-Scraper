@@ -1,0 +1,368 @@
+import type { NormalizedRawPost, ScrapeLogger } from './types.js';
+
+export interface PlayStoreScrapeOptions {
+  target: string;
+  mode?: 'auto' | 'appId' | 'search';
+  lang?: string;
+  country?: string;
+  minRating?: number;
+  maxRating?: number;
+  ratings?: number[];
+  maxItems?: number;
+  maxApps?: number;
+  onLog?: ScrapeLogger;
+}
+
+interface GplayReviewItem {
+  id?: string;
+  date?: string;
+  score?: number;
+  url?: string;
+  title?: string | null;
+  text?: string | null;
+}
+
+interface GplayReviewsResult {
+  data?: GplayReviewItem[];
+  nextPaginationToken?: string | null;
+}
+
+interface GplayAppItem {
+  appId?: string;
+  title?: string;
+}
+
+interface GplayApi {
+  sort?: {
+    NEWEST?: number;
+    RATING?: number;
+    HELPFULNESS?: number;
+  };
+  app: (opts: { appId: string; lang?: string; country?: string }) => Promise<GplayAppItem>;
+  search: (opts: {
+    term: string;
+    num?: number;
+    lang?: string;
+    country?: string;
+  }) => Promise<GplayAppItem[]>;
+  reviews: (opts: {
+    appId: string;
+    lang?: string;
+    country?: string;
+    sort?: number;
+    num?: number;
+    paginate?: boolean;
+    nextPaginationToken?: string;
+  }) => Promise<GplayReviewsResult>;
+}
+
+const APP_ID_REGEX = /^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
+const PAGE_DELAY_MS = 400;
+
+let cachedGplay: GplayApi | null = null;
+
+async function loadGplay(): Promise<GplayApi> {
+  if (cachedGplay) return cachedGplay;
+
+  const mod = (await import('google-play-scraper')) as unknown as Record<string, unknown>;
+  const candidates: Array<Record<string, unknown> | undefined> = [
+    mod,
+    mod.default as Record<string, unknown> | undefined,
+    (mod.default as Record<string, unknown> | undefined)?.default as
+      | Record<string, unknown>
+      | undefined,
+  ];
+
+  for (const candidate of candidates) {
+    if (
+      candidate &&
+      typeof candidate.reviews === 'function' &&
+      typeof candidate.search === 'function'
+    ) {
+      cachedGplay = candidate as unknown as GplayApi;
+      return cachedGplay;
+    }
+  }
+
+  throw new Error('Failed to load google-play-scraper module');
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function extractPlayStoreAppId(rawToken: string): string | null {
+  const token = rawToken.trim();
+  if (!token) return null;
+
+  if (token.startsWith('http://') || token.startsWith('https://')) {
+    try {
+      const parsed = new URL(token);
+      const idParam = parsed.searchParams.get('id')?.trim() ?? '';
+      return APP_ID_REGEX.test(idParam) ? idParam : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return APP_ID_REGEX.test(token) ? token : null;
+}
+
+function normalizeDate(value?: string): string | null {
+  if (!value) return null;
+  const dt = new Date(value);
+  return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+}
+
+function buildReviewContent(
+  appId: string,
+  appTitle: string | undefined,
+  title: string | null | undefined,
+  text: string | null | undefined
+): string {
+  const cleanTitle = (title ?? '').trim();
+  const cleanText = (text ?? '').trim();
+
+  let body = '';
+  if (cleanTitle && cleanText) {
+    body = cleanText.toLowerCase().startsWith(cleanTitle.toLowerCase())
+      ? cleanText
+      : `${cleanTitle} — ${cleanText}`;
+  } else {
+    body = cleanText || cleanTitle;
+  }
+
+  if (!body) return '';
+
+  const prefix = appTitle ? `[${appTitle} (${appId})]` : `[${appId}]`;
+  return `${prefix} ${body}`.slice(0, 10000);
+}
+
+interface ResolvedApp {
+  appId: string;
+  title?: string;
+}
+
+async function resolveTargetApps(
+  gplay: GplayApi,
+  options: {
+    target: string;
+    mode: 'auto' | 'appId' | 'search';
+    lang: string;
+    country: string;
+    maxApps: number;
+    log: ScrapeLogger;
+  }
+): Promise<ResolvedApp[]> {
+  const { target, mode, lang, country, maxApps, log } = options;
+  const trimmedTarget = target.trim();
+  if (!trimmedTarget) {
+    throw new Error('Play Store target (App ID or keyword) is required');
+  }
+
+  const tokens = trimmedTarget
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  const extractedIds = tokens.map(extractPlayStoreAppId);
+  const allTokensAreAppIds =
+    extractedIds.length > 0 && extractedIds.every((id): id is string => id !== null);
+
+  if (mode === 'appId' || (mode === 'auto' && allTokensAreAppIds)) {
+    const appIds = extractedIds.filter((id): id is string => id !== null);
+    if (appIds.length === 0) {
+      throw new Error(`Invalid Play Store App ID: "${trimmedTarget}"`);
+    }
+
+    const resolved: ResolvedApp[] = [];
+    for (const appId of appIds) {
+      try {
+        const info = await gplay.app({ appId, lang, country });
+        resolved.push({ appId, title: info.title?.trim() || undefined });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isNotFound = /404|not found/i.test(msg);
+        if (isNotFound && mode === 'auto' && appIds.length === 1) {
+          log(
+            `App ID "${appId}" not found directly; falling back to keyword search`,
+            'warn'
+          );
+          return searchAppsByKeyword(gplay, trimmedTarget, maxApps, lang, country, log);
+        }
+        if (isNotFound && mode === 'appId') {
+          throw new Error(`Play Store app not found: ${appId}`);
+        }
+        log(`Could not fetch metadata for ${appId} (${msg}); continuing with reviews`, 'warn');
+        resolved.push({ appId });
+      }
+    }
+
+    log(
+      `Resolved ${resolved.length} Play Store app(s): ${resolved
+        .map((a) => (a.title ? `${a.title} (${a.appId})` : a.appId))
+        .join(', ')}`,
+      'info'
+    );
+    return resolved;
+  }
+
+  return searchAppsByKeyword(gplay, trimmedTarget, maxApps, lang, country, log);
+}
+
+async function searchAppsByKeyword(
+  gplay: GplayApi,
+  term: string,
+  maxApps: number,
+  lang: string,
+  country: string,
+  log: ScrapeLogger
+): Promise<ResolvedApp[]> {
+  log(`Searching Play Store apps for keyword "${term}" (lang=${lang}, country=${country})...`, 'info');
+  const found = await gplay.search({ term, num: maxApps, lang, country });
+
+  const resolved: ResolvedApp[] = [];
+  const seen = new Set<string>();
+  for (const item of found) {
+    const appId = item.appId?.trim();
+    if (!appId || seen.has(appId)) continue;
+    seen.add(appId);
+    resolved.push({ appId, title: item.title?.trim() || undefined });
+    if (resolved.length >= maxApps) break;
+  }
+
+  if (resolved.length === 0) {
+    log(`No Play Store apps found for keyword "${term}"`, 'warn');
+    return [];
+  }
+
+  log(
+    `Found ${resolved.length} app(s) for "${term}": ${resolved
+      .map((a) => (a.title ? `${a.title} (${a.appId})` : a.appId))
+      .join(', ')}`,
+    'info'
+  );
+  return resolved;
+}
+
+export async function scrapePlayStore(
+  options: PlayStoreScrapeOptions
+): Promise<NormalizedRawPost[]> {
+  const log: ScrapeLogger = options.onLog ?? (() => {});
+  const mode = options.mode ?? 'auto';
+  const lang = (options.lang ?? 'id').trim();
+  const country = (options.country ?? 'id').trim();
+  const minRating = options.minRating ?? 1;
+  const maxRating = options.maxRating ?? 3;
+  const maxItems = Math.max(1, Math.min(500, options.maxItems ?? 50));
+  const maxApps = Math.max(1, Math.min(10, options.maxApps ?? 3));
+
+  const allowedRatings = new Set<number>();
+  if (options.ratings && options.ratings.length > 0) {
+    for (const r of options.ratings) {
+      if (r >= 1 && r <= 5) allowedRatings.add(Math.round(r));
+    }
+  } else {
+    for (let r = minRating; r <= maxRating; r += 1) {
+      if (r >= 1 && r <= 5) allowedRatings.add(r);
+    }
+  }
+
+  if (allowedRatings.size === 0) {
+    throw new Error('Play Store rating filter must include at least one star rating (1-5)');
+  }
+
+  const gplay = await loadGplay();
+  const apps = await resolveTargetApps(gplay, {
+    target: options.target,
+    mode,
+    lang,
+    country,
+    maxApps,
+    log,
+  });
+
+  if (apps.length === 0) return [];
+
+  const results: NormalizedRawPost[] = [];
+  const seenIds = new Set<string>();
+  const sortNewest = gplay.sort?.NEWEST ?? 2;
+  const ratingsLabel = Array.from(allowedRatings).sort((a, b) => a - b).join(',');
+
+  log(
+    `Scraping Play Store reviews (stars=[${ratingsLabel}], lang=${lang}, country=${country}, maxItems=${maxItems})`,
+    'info'
+  );
+
+  for (let appIdx = 0; appIdx < apps.length; appIdx += 1) {
+    if (results.length >= maxItems) break;
+
+    const app = apps[appIdx];
+    const remainingTotal = maxItems - results.length;
+    const remainingApps = apps.length - appIdx;
+    const perAppQuota = Math.ceil(remainingTotal / remainingApps);
+    const maxPages = Math.min(10, Math.max(4, Math.ceil(perAppQuota / 10)));
+
+    let appCollected = 0;
+    let nextPaginationToken: string | undefined;
+
+    for (let page = 1; page <= maxPages; page += 1) {
+      if (appCollected >= perAppQuota || results.length >= maxItems) break;
+      if (page > 1) {
+        await sleep(PAGE_DELAY_MS);
+      }
+
+      const response = await gplay.reviews({
+        appId: app.appId,
+        lang,
+        country,
+        sort: sortNewest,
+        num: 150,
+        paginate: true,
+        nextPaginationToken,
+      });
+
+      const batch = Array.isArray(response?.data) ? response.data : [];
+      let pageMatched = 0;
+
+      for (const item of batch) {
+        if (appCollected >= perAppQuota || results.length >= maxItems) break;
+
+        const score = typeof item.score === 'number' ? Math.round(item.score) : Number(item.score);
+        if (!Number.isFinite(score) || !allowedRatings.has(score)) continue;
+
+        const externalId = item.id ? String(item.id).trim() : '';
+        if (!externalId || seenIds.has(externalId)) continue;
+
+        const content = buildReviewContent(app.appId, app.title, item.title, item.text);
+        if (!content) continue;
+
+        seenIds.add(externalId);
+        const url =
+          item.url?.trim() ||
+          `https://play.google.com/store/apps/details?id=${encodeURIComponent(app.appId)}&reviewId=${encodeURIComponent(externalId)}`;
+
+        results.push({
+          external_id: externalId,
+          url,
+          content,
+          rating_or_score: score,
+          posted_at: normalizeDate(item.date),
+        });
+        appCollected += 1;
+        pageMatched += 1;
+      }
+
+      log(
+        `[playstore] ${app.appId} page ${page}: fetched ${batch.length}, matched ${pageMatched} (${results.length}/${maxItems} total)`,
+        'info'
+      );
+
+      nextPaginationToken = response?.nextPaginationToken ?? undefined;
+      if (!nextPaginationToken || batch.length === 0) break;
+    }
+  }
+
+  log(`[playstore] Finished scraping: ${results.length} review(s) collected`, 'success');
+  return results;
+}
