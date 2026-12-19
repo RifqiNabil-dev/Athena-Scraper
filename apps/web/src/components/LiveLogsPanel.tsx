@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Radio, Terminal, Trash2 } from 'lucide-react';
-import type { DisplayLogItem, SseConnectionState } from '../hooks/useLiveLogs';
+import { MAX_DISPLAY_LOGS, type DisplayLogItem, type SseConnectionState } from '../hooks/useLiveLogs';
 import { NeoBadge, NeoButton, NeoCard, NeoToggle } from './ui';
 
 export interface LiveLogsPanelProps {
@@ -55,7 +55,7 @@ export function LiveLogsPanel({
   }[connectionState];
 
   return (
-    <NeoCard padding="md" className="flex h-full flex-col gap-4">
+    <NeoCard padding="md" className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] text-[#5ED3C6]">
@@ -101,7 +101,7 @@ export function LiveLogsPanel({
         aria-live="polite"
         aria-label="Console Live Logs SSE"
         data-testid="live-logs-console"
-        className="h-[520px] flex-1 overflow-y-auto rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-4 font-mono text-xs leading-relaxed text-[#F2EFE9] lg:h-[680px]"
+        className="h-[520px] max-h-[520px] lg:h-[680px] lg:max-h-[680px] overflow-y-auto overscroll-contain rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-4 font-mono text-xs leading-relaxed text-[#F2EFE9]"
       >
         {logs.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-[#A6A4B0]">
@@ -134,6 +134,16 @@ export function LiveLogsPanel({
             ))}
           </div>
         )}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[#A6A4B0]">
+        <span>Buffer ring otomatis (maks {MAX_DISPLAY_LOGS} event terbaru)</span>
+        <span
+          data-testid="live-logs-line-count"
+          className="rounded-lg border-2 border-[#0B0B0F] bg-[#15151A] px-2.5 py-0.5 font-bold text-[#F2EFE9]"
+        >
+          {logs.length} / {MAX_DISPLAY_LOGS} baris
+        </span>
       </div>
     </NeoCard>
   );

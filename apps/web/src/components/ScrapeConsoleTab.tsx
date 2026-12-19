@@ -1131,7 +1131,7 @@ export function ScrapeConsoleTab({
       </div>
 
       {/* Right Column: Live Logs SSE Panel */}
-      <div className="lg:col-span-7">
+      <div className="lg:col-span-7 lg:self-start lg:sticky lg:top-6">
         <LiveLogsPanel logs={logs} connectionState={sseState} onClear={onClearLogs} />
       </div>
       </div>

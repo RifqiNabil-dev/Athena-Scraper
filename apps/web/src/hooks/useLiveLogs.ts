@@ -14,7 +14,7 @@ export interface DisplayLogItem {
   kind: 'log' | 'status';
 }
 
-const MAX_DISPLAY_LOGS = 400;
+export const MAX_DISPLAY_LOGS = 400;
 
 interface UseLiveLogsOptions {
   onDataChange?: () => void;

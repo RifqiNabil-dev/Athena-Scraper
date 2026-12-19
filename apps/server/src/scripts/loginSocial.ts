@@ -2,24 +2,25 @@ import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import {
   openSocialLoginSession,
-  type SocialPlatform,
+  type SocialLoginPlatform,
 } from '../scrapers/playwrightSocial.js';
 
 function printUsage(): void {
   console.log('Penggunaan CLI Login Social (Athena Scraper):');
   console.log('  npm run login:social -- --platform=threads');
   console.log('  npm run login:social -- --platform=x');
+  console.log('  npm run login:social -- --platform=reddit');
   console.log('');
   console.log('Opsi:');
-  console.log('  --platform=threads|x   Platform media sosial target (wajib pada mode non-interaktif)');
-  console.log('  -p threads|x           Alias singkat untuk --platform');
-  console.log('  --help, -h             Tampilkan bantuan ini');
+  console.log('  --platform=threads|x|reddit   Platform target (wajib pada mode non-interaktif)');
+  console.log('  -p threads|x|reddit           Alias singkat untuk --platform');
+  console.log('  --help, -h                    Tampilkan bantuan ini');
 }
 
-function normalizePlatform(raw?: string): SocialPlatform | null {
+function normalizePlatform(raw?: string): SocialLoginPlatform | null {
   if (!raw) return null;
   const cleaned = raw.trim().toLowerCase();
-  if (cleaned === 'threads' || cleaned === 'x') {
+  if (cleaned === 'threads' || cleaned === 'x' || cleaned === 'reddit') {
     return cleaned;
   }
   return null;
@@ -27,7 +28,7 @@ function normalizePlatform(raw?: string): SocialPlatform | null {
 
 function parseCliArgs(argv: string[]): {
   help: boolean;
-  platform: SocialPlatform | null;
+  platform: SocialLoginPlatform | null;
   invalidPlatformValue: string | null;
   autoCloseMs?: number;
 } {
@@ -83,13 +84,14 @@ function parseCliArgs(argv: string[]): {
   };
 }
 
-async function promptPlatformInteractively(): Promise<SocialPlatform | null> {
+async function promptPlatformInteractively(): Promise<SocialLoginPlatform | null> {
   const rl = readline.createInterface({ input, output });
   try {
-    const answer = await rl.question('Pilih platform login (1 = threads, 2 = x): ');
+    const answer = await rl.question('Pilih platform login (1 = threads, 2 = x, 3 = reddit): ');
     const trimmed = answer.trim().toLowerCase();
     if (trimmed === '1' || trimmed === 'threads') return 'threads';
     if (trimmed === '2' || trimmed === 'x') return 'x';
+    if (trimmed === '3' || trimmed === 'reddit') return 'reddit';
     return null;
   } finally {
     rl.close();
@@ -106,7 +108,7 @@ async function main(): Promise<void> {
 
   if (parsed.invalidPlatformValue) {
     console.error(
-      `[login:social] Platform tidak valid: "${parsed.invalidPlatformValue}". Gunakan "threads" atau "x".`
+      `[login:social] Platform tidak valid: "${parsed.invalidPlatformValue}". Gunakan "threads", "x", atau "reddit".`
     );
     printUsage();
     process.exit(1);
@@ -120,7 +122,7 @@ async function main(): Promise<void> {
   }
 
   if (!platform) {
-    console.error('[login:social] Argumen platform wajib diisi (threads atau x).');
+    console.error('[login:social] Argumen platform wajib diisi (threads, x, atau reddit).');
     printUsage();
     process.exit(1);
   }

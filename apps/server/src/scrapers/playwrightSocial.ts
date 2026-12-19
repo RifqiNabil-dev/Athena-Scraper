@@ -6,6 +6,7 @@ import { withBrowserLock } from '../services/browserLock.js';
 import type { NormalizedRawPost, ScrapeLogger } from './types.js';
 
 export type SocialPlatform = 'threads' | 'x';
+export type SocialLoginPlatform = SocialPlatform | 'reddit';
 
 export const SOCIAL_MAX_ITEMS_CAP = 50;
 export const DEFAULT_SOCIAL_MAX_ITEMS = 30;
@@ -32,16 +33,18 @@ export interface SocialScrapeOptions {
 }
 
 export interface OpenSocialLoginOptions {
-  platform: SocialPlatform;
+  platform: SocialLoginPlatform;
   loginUrl?: string;
   autoCloseMs?: number;
 }
 
-export function getSocialPlatformLabel(platform: SocialPlatform): string {
-  return platform === 'threads' ? 'Threads' : 'X';
+export function getSocialPlatformLabel(platform: SocialLoginPlatform): string {
+  if (platform === 'threads') return 'Threads';
+  if (platform === 'reddit') return 'Reddit';
+  return 'X';
 }
 
-export function getSocialLoginCommand(platform: SocialPlatform): string {
+export function getSocialLoginCommand(platform: SocialLoginPlatform): string {
   return `npm run login:social -- --platform=${platform}`;
 }
 
@@ -123,7 +126,7 @@ function buildChromiumArgs(): string[] {
 }
 
 async function launchSocialContext(
-  platform: SocialPlatform,
+  platform: SocialLoginPlatform,
   headless: boolean
 ): Promise<{ context: BrowserContext; profileDir: string }> {
   const profileDir = getBrowserProfilePath(platform);
@@ -143,12 +146,15 @@ function getPlatformBaseUrl(platform: SocialPlatform): string {
   return (process.env.X_BASE_URL || 'https://x.com').replace(/\/+$/, '');
 }
 
-function getPlatformLoginUrl(platform: SocialPlatform, overrideUrl?: string): string {
+function getPlatformLoginUrl(platform: SocialLoginPlatform, overrideUrl?: string): string {
   if (overrideUrl && overrideUrl.trim()) {
     return overrideUrl.trim();
   }
   if (platform === 'threads') {
     return process.env.THREADS_LOGIN_URL || `${getPlatformBaseUrl('threads')}/login`;
+  }
+  if (platform === 'reddit') {
+    return process.env.REDDIT_LOGIN_URL || 'https://www.reddit.com/login';
   }
   return process.env.X_LOGIN_URL || `${getPlatformBaseUrl('x')}/i/flow/login`;
 }
@@ -226,19 +232,42 @@ export function extractXPostsFromJson(payload: unknown): NormalizedRawPost[] {
       return;
     }
 
+    // Handle TweetWithVisibilityResults wrapper by unwrapping obj.tweet
+    if (obj.__typename === 'TweetWithVisibilityResults' && isRecord(obj.tweet)) {
+      const unwrapped: Record<string, unknown> = {
+        __typename: 'Tweet',
+        ...(isRecord(obj.core) ? { core: obj.core } : {}),
+        ...(typeof obj.rest_id === 'string' ? { rest_id: obj.rest_id } : {}),
+        ...obj.tweet,
+      };
+      walk(unwrapped);
+      return;
+    }
+
+    // Explicitly support tweet_results.result structure
+    if (isRecord(obj.tweet_results) && isRecord(obj.tweet_results.result)) {
+      walk(obj.tweet_results.result);
+    }
+
     const legacy = isRecord(obj.legacy) ? obj.legacy : null;
+    const noteTweetObj = isRecord(obj.note_tweet) ? obj.note_tweet : null;
     const isTweetLike =
       obj.__typename === 'Tweet' ||
-      (typeof obj.rest_id === 'string' && legacy !== null) ||
-      (typeof obj.id_str === 'string' && typeof obj.full_text === 'string');
+      (typeof obj.rest_id === 'string' && (legacy !== null || noteTweetObj !== null)) ||
+      (typeof obj.id_str === 'string' &&
+        (typeof obj.full_text === 'string' || typeof obj.text === 'string'));
 
     if (isTweetLike) {
       // Skip pure retweets
-      const isRetweet = Boolean(legacy?.retweeted_status_result);
-      const noteTweet = isRecord(obj.note_tweet) ? obj.note_tweet : null;
-      const noteResults = noteTweet && isRecord(noteTweet.note_tweet_results)
-        ? noteTweet.note_tweet_results
-        : null;
+      const isRetweet = Boolean(
+        legacy?.retweeted_status_result ||
+          obj.retweeted_status_id_str ||
+          obj.retweeted_status
+      );
+      const noteResults =
+        noteTweetObj && isRecord(noteTweetObj.note_tweet_results)
+          ? noteTweetObj.note_tweet_results
+          : null;
       const noteResult = noteResults && isRecord(noteResults.result) ? noteResults.result : null;
 
       const rawText =
@@ -262,7 +291,10 @@ export function extractXPostsFromJson(payload: unknown): NormalizedRawPost[] {
       ) {
         const core = isRecord(obj.core) ? obj.core : null;
         const userResults = core && isRecord(core.user_results) ? core.user_results : null;
-        const userResult = userResults && isRecord(userResults.result) ? userResults.result : null;
+        const rawUserResult =
+          userResults && isRecord(userResults.result) ? userResults.result : null;
+        const userResult =
+          rawUserResult && isRecord(rawUserResult.user) ? rawUserResult.user : rawUserResult;
         const userLegacy = userResult && isRecord(userResult.legacy) ? userResult.legacy : null;
         const userCore = userResult && isRecord(userResult.core) ? userResult.core : null;
         const directUser = isRecord(obj.user) ? obj.user : null;
@@ -425,7 +457,10 @@ function shouldInspectNetworkResponse(platform: SocialPlatform, response: Respon
     return (
       isJsonLike &&
       (/\/i\/api\/graphql\//i.test(url) ||
+        /^https?:\/\/api\.(?:x|twitter)\.com\/graphql\//i.test(url) ||
+        /\/graphql\//i.test(url) ||
         /SearchTimeline/i.test(url) ||
+        /search\/adaptive/i.test(url) ||
         /\/i\/api\/2\/search\//i.test(url) ||
         /\/api\/(graphql|search)/i.test(url))
     );
@@ -484,80 +519,83 @@ async function detectAuthState(
 
   try {
     const domState = await page.evaluate((plat) => {
-      const isVisible = (el: Element | null): boolean => {
-        if (!el) return false;
-        const rect = el.getBoundingClientRect();
-        const style = window.getComputedStyle(el);
-        return (
-          rect.width > 0 &&
-          rect.height > 0 &&
-          style.visibility !== 'hidden' &&
-          style.display !== 'none'
-        );
+      const groups: Record<string, string[]> =
+        plat === 'x'
+          ? {
+              login: [
+                '[data-social-login-wall="true"]',
+                'form[action*="login"]',
+                '[data-testid="loginButton"]',
+                'input[name="text"][autocomplete="username"]',
+                'a[href="/login"]',
+                'a[href="/i/flow/login"]',
+              ],
+              auth: [
+                '[data-testid="SideNav_AccountSwitcher_Button"]',
+                '[data-testid="AppTabBar_Profile_Link"]',
+                '[data-testid="SideNav_NewTweet_Button"]',
+              ],
+              contentVisible: ['[data-testid="emptyState"]'],
+            }
+          : {
+              login: [
+                '[data-social-login-wall="true"]',
+                'form[action*="login"]',
+                'a[href*="/login"]',
+                'button[data-testid="login-button"]',
+                'input[name="username"]',
+              ],
+              auth: [
+                'svg[aria-label="Create"]',
+                'svg[aria-label="Buat"]',
+                'a[href*="/activity"]',
+                '[data-testid="threads-authenticated"]',
+              ],
+              contentVisible: ['[data-testid="search-results"]', 'main'],
+            };
+
+      const visibleFlags: Record<string, boolean> = {
+        login: false,
+        auth: false,
+        contentVisible: false,
       };
 
-      const anyVisible = (selectors: string[]): boolean => {
-        for (const sel of selectors) {
-          const nodes = document.querySelectorAll(sel);
-          for (const node of Array.from(nodes)) {
-            if (isVisible(node)) return true;
+      const groupKeys = Object.keys(groups);
+      for (let g = 0; g < groupKeys.length; g += 1) {
+        const key = groupKeys[g];
+        const selectors = groups[key];
+        let foundVisible = false;
+        for (let s = 0; s < selectors.length && !foundVisible; s += 1) {
+          const nodes = document.querySelectorAll(selectors[s]);
+          for (let n = 0; n < nodes.length; n += 1) {
+            const el = nodes[n];
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            const style = window.getComputedStyle(el);
+            if (style.visibility !== 'hidden' && style.display !== 'none') {
+              foundVisible = true;
+              break;
+            }
           }
         }
-        return false;
-      };
+        visibleFlags[key] = foundVisible;
+      }
 
       const hasExplicitAuthAttr = Boolean(
         document.querySelector('[data-social-authenticated="true"]')
       );
-      const hasExplicitLoginWall = anyVisible([
-        '[data-social-login-wall="true"]',
-        'form[action*="login"]',
-      ]);
 
-      if (plat === 'x') {
-        const hasLoginUi =
-          hasExplicitLoginWall ||
-          anyVisible([
-            '[data-testid="loginButton"]',
-            'input[name="text"][autocomplete="username"]',
-            'a[href="/login"]',
-            'a[href="/i/flow/login"]',
-          ]);
-        const hasAuthUi =
-          hasExplicitAuthAttr ||
-          anyVisible([
-            '[data-testid="SideNav_AccountSwitcher_Button"]',
-            '[data-testid="AppTabBar_Profile_Link"]',
-            '[data-testid="SideNav_NewTweet_Button"]',
-          ]);
-        const hasContent =
-          document.querySelectorAll('article[data-testid="tweet"], article[role="article"]')
-            .length > 0 || anyVisible(['[data-testid="emptyState"]']);
+      const hasContentNodes =
+        plat === 'x'
+          ? document.querySelectorAll('article[data-testid="tweet"], article[role="article"]')
+              .length > 0
+          : document.querySelectorAll('a[href*="/post/"], a[href*="/t/"]').length > 0;
 
-        return { hasLoginUi, hasAuthUi, hasContent };
-      }
-
-      // Threads
-      const hasLoginUi =
-        hasExplicitLoginWall ||
-        anyVisible([
-          'a[href*="/login"]',
-          'button[data-testid="login-button"]',
-          'input[name="username"]',
-        ]);
-      const hasAuthUi =
-        hasExplicitAuthAttr ||
-        anyVisible([
-          'svg[aria-label="Create"]',
-          'svg[aria-label="Buat"]',
-          'a[href*="/activity"]',
-          '[data-testid="threads-authenticated"]',
-        ]);
-      const hasContent =
-        document.querySelectorAll('a[href*="/post/"], a[href*="/t/"]').length > 0 ||
-        anyVisible(['[data-testid="search-results"]', 'main']);
-
-      return { hasLoginUi, hasAuthUi, hasContent };
+      return {
+        hasLoginUi: visibleFlags.login,
+        hasAuthUi: hasExplicitAuthAttr || visibleFlags.auth,
+        hasContent: hasContentNodes || visibleFlags.contentVisible,
+      };
     }, platform);
 
     if (domState.hasLoginUi && !domState.hasAuthUi && !hasPlatformAuthCookie) {
@@ -613,9 +651,18 @@ async function waitForSocialSearchReady(
 async function extractThreadsSsrJsonFromPage(page: Page): Promise<NormalizedRawPost[]> {
   try {
     const scripts = await page.evaluate(() => {
-      return Array.from(document.querySelectorAll('script[type="application/json"]'))
-        .map((el) => el.textContent || '')
-        .filter((txt) => txt.length > 50 && (txt.includes('"caption"') || txt.includes('"text_post_app_info"')));
+      const out: string[] = [];
+      const nodes = document.querySelectorAll('script[type="application/json"]');
+      for (let i = 0; i < nodes.length; i += 1) {
+        const txt = nodes[i].textContent || '';
+        if (
+          txt.length > 50 &&
+          (txt.includes('"caption"') || txt.includes('"text_post_app_info"'))
+        ) {
+          out.push(txt);
+        }
+      }
+      return out;
     });
 
     const posts: NormalizedRawPost[] = [];
@@ -652,7 +699,35 @@ async function extractSocialPostsFromDom(
       );
 
       for (const article of articles) {
-        if (article.querySelector('[data-testid="placementTracking"]')) {
+        const textEl =
+          (article.querySelector('[data-testid="tweetText"]') as HTMLElement | null) ??
+          (article.querySelector('div[lang]') as HTMLElement | null);
+
+        let isPromoted = Boolean(article.querySelector('[data-testid="promotedIndicator"]'));
+        if (!isPromoted) {
+          const metaNodes = article.querySelectorAll('span, div');
+          for (let m = 0; m < metaNodes.length; m += 1) {
+            const node = metaNodes[m];
+            if (node.children.length > 0) continue;
+            if (textEl && textEl.contains(node)) continue;
+            if (node.closest('[data-testid="tweetText"], [data-testid="User-Name"], a[href]')) {
+              continue;
+            }
+            const badgeText = (node.textContent || '').trim();
+            if (
+              badgeText === 'Ad' ||
+              badgeText === 'Promoted' ||
+              badgeText === 'Iklan' ||
+              badgeText === 'Dipromosikan' ||
+              /^Promoted by\s/i.test(badgeText) ||
+              /^Dipromosikan oleh\s/i.test(badgeText)
+            ) {
+              isPromoted = true;
+              break;
+            }
+          }
+        }
+        if (isPromoted) {
           continue;
         }
 
@@ -674,9 +749,6 @@ async function extractSocialPostsFromDom(
         const externalId = match[2];
         if (!externalId || seen.has(externalId)) continue;
 
-        const textEl =
-          (article.querySelector('[data-testid="tweetText"]') as HTMLElement | null) ??
-          (article.querySelector('div[lang]') as HTMLElement | null);
         const content = (textEl?.innerText || textEl?.textContent || '').trim();
         if (!content || content.startsWith('RT @')) continue;
 
@@ -767,23 +839,31 @@ async function extractSocialPostsFromDom(
         content = (directTextEl.innerText || directTextEl.textContent || '').trim();
       } else {
         const ignoreLabels = new Set(['like', 'reply', 'repost', 'share', 'suka', 'balas', 'bagikan']);
-        const textCandidates = Array.from(
-          container.querySelectorAll('div[dir="auto"], span[dir="auto"], p')
-        )
-          .filter((el) => !el.closest('button') && !el.closest('a[href*="/post/"]'))
-          .map((el) => ((el as HTMLElement).innerText || el.textContent || '').trim())
-          .filter((txt) => {
-            if (txt.length < 4) return false;
-            const lower = txt.toLowerCase();
-            if (ignoreLabels.has(lower)) return false;
-            if (username && lower === username.toLowerCase()) return false;
-            if (/^\d+[smhdw]$/.test(lower)) return false;
-            return true;
-          });
+        const candidateNodes = container.querySelectorAll('div[dir="auto"], span[dir="auto"], p');
+        const textCandidates: string[] = [];
+        for (let c = 0; c < candidateNodes.length; c += 1) {
+          const el = candidateNodes[c];
+          if (el.closest('button') || el.closest('a[href*="/post/"]')) continue;
+          const txt = ((el as HTMLElement).innerText || el.textContent || '').trim();
+          if (txt.length < 4) continue;
+          const lower = txt.toLowerCase();
+          if (ignoreLabels.has(lower)) continue;
+          if (username && lower === username.toLowerCase()) continue;
+          if (/^\d+[smhdw]$/.test(lower)) continue;
+          textCandidates.push(txt);
+        }
 
         const uniqueLines: string[] = [];
-        for (const txt of textCandidates) {
-          if (!uniqueLines.some((existing) => existing.includes(txt))) {
+        for (let t = 0; t < textCandidates.length; t += 1) {
+          const txt = textCandidates[t];
+          let alreadyIncluded = false;
+          for (let u = 0; u < uniqueLines.length; u += 1) {
+            if (uniqueLines[u].includes(txt)) {
+              alreadyIncluded = true;
+              break;
+            }
+          }
+          if (!alreadyIncluded) {
             uniqueLines.push(txt);
           }
         }
@@ -976,16 +1056,19 @@ export async function scrapeSocial(
 
         const collected = new Map<string, NormalizedRawPost>();
         const networkBuffer: NormalizedRawPost[] = [];
+        const pendingResponseTasks = new Set<Promise<void>>();
+        let matchedJsonResponsesCount = 0;
         let networkExtractedCount = 0;
         let domFallbackCount = 0;
 
         responseHandler = (response: Response) => {
           if (!shouldInspectNetworkResponse(platform, response)) return;
-          void (async () => {
+          const task = (async () => {
             try {
               const rawBody = await response.text();
               const parsed = safeJsonParse(rawBody);
               if (!parsed) return;
+              matchedJsonResponsesCount += 1;
               const extracted =
                 platform === 'x'
                   ? extractXPostsFromJson(parsed)
@@ -997,6 +1080,10 @@ export async function scrapeSocial(
               // Ignore body read errors when page navigates or context closes
             }
           })();
+          pendingResponseTasks.add(task);
+          void task.finally(() => {
+            pendingResponseTasks.delete(task);
+          });
         };
 
         page.on('response', responseHandler);
@@ -1008,6 +1095,22 @@ export async function scrapeSocial(
         log(`[${platform}] Memeriksa status sesi login ${label}...`, 'info');
         await waitForSocialSearchReady(context, page, platform, 15_000);
         log(`[${platform}] Sesi login ${label} aktif. Memulai ekstraksi postingan...`, 'info');
+
+        if (platform === 'x') {
+          try {
+            await page
+              .locator(
+                'article[data-testid="tweet"], article[role="article"], [data-testid="emptyState"]'
+              )
+              .first()
+              .waitFor({ state: 'attached', timeout: 10_000 });
+          } catch {
+            log(
+              '[x] Belum ada elemen tweet/emptyState setelah menunggu 10 detik; melanjutkan pemeriksaan...',
+              'warn'
+            );
+          }
+        }
 
         if (platform === 'threads') {
           const ssrPosts = await extractThreadsSsrJsonFromPage(page);
@@ -1031,6 +1134,13 @@ export async function scrapeSocial(
 
         let stagnantRounds = 0;
         for (let round = 0; round <= maxScrollRounds; round += 1) {
+          if (pendingResponseTasks.size > 0) {
+            await Promise.race([
+              Promise.allSettled(Array.from(pendingResponseTasks)),
+              sleep(1_500),
+            ]);
+          }
+
           const netAdded = absorbNetworkPosts();
 
           let domAdded = 0;
@@ -1054,6 +1164,32 @@ export async function scrapeSocial(
             );
           } else {
             stagnantRounds += 1;
+            if (platform === 'x' && round === 0) {
+              const diag = await page
+                .evaluate(() => ({
+                  articles: document.querySelectorAll(
+                    'article[data-testid="tweet"], article[role="article"], article'
+                  ).length,
+                  tweetTexts: document.querySelectorAll('[data-testid="tweetText"]').length,
+                  statusLinks: document.querySelectorAll('a[href*="/status/"]').length,
+                  emptyStates: document.querySelectorAll('[data-testid="emptyState"]').length,
+                }))
+                .catch(() => ({
+                  articles: 0,
+                  tweetTexts: 0,
+                  statusLinks: 0,
+                  emptyStates: 0,
+                }));
+
+              log(
+                `[x] Diagnostik Round 0 (0 post): article=${diag.articles}, tweetText=${diag.tweetTexts}, link /status/=${diag.statusLinks}, response JSON=${matchedJsonResponsesCount} (emptyState=${diag.emptyStates})`,
+                'warn',
+                {
+                  ...diag,
+                  jsonResponses: matchedJsonResponsesCount,
+                }
+              );
+            }
           }
 
           if (collected.size >= maxItems) {

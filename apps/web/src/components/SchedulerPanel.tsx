@@ -277,10 +277,18 @@ export function SchedulerPanel({
         {/* 3-Column Form Grid */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           {/* Column 1: Cron Schedule */}
-          <fieldset className="space-y-3 rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-4">
-            <legend className="px-1.5 text-xs font-bold uppercase tracking-wider text-[#F4D35E]">
+          <section
+            aria-labelledby="scheduler-col-cron"
+            className="rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-4"
+          >
+            <h3
+              id="scheduler-col-cron"
+              className="border-b-2 border-[#0B0B0F] pb-2 mb-3 text-xs font-bold uppercase tracking-wider text-[#F4D35E]"
+            >
               1. Jadwal Cron
-            </legend>
+            </h3>
+
+            <div className="space-y-3">
 
             <div>
               <label
@@ -361,13 +369,22 @@ export function SchedulerPanel({
                 className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-3 py-2 font-mono text-xs text-[#F2EFE9] outline-none focus:border-[#F4D35E]"
               />
             </div>
-          </fieldset>
+            </div>
+          </section>
 
           {/* Column 2: Search Preset */}
-          <fieldset className="space-y-3 rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-4">
-            <legend className="px-1.5 text-xs font-bold uppercase tracking-wider text-[#5ED3C6]">
+          <section
+            aria-labelledby="scheduler-col-preset"
+            className="rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-4"
+          >
+            <h3
+              id="scheduler-col-preset"
+              className="border-b-2 border-[#0B0B0F] pb-2 mb-3 text-xs font-bold uppercase tracking-wider text-[#5ED3C6]"
+            >
               2. Preset Pencarian
-            </legend>
+            </h3>
+
+            <div className="space-y-3">
 
             <div>
               <label
@@ -501,15 +518,23 @@ export function SchedulerPanel({
                 </div>
               ) : null}
             </div>
-          </fieldset>
+            </div>
+          </section>
 
           {/* Column 3: Auto-Analyze Gemini Web & Last Run Status */}
-          <fieldset className="flex flex-col justify-between space-y-3 rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-4">
-            <legend className="px-1.5 text-xs font-bold uppercase tracking-wider text-[#B49BF7]">
-              3. Auto-Run Gemini Web
-            </legend>
+          <section
+            aria-labelledby="scheduler-col-gemini"
+            className="flex flex-col justify-between rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-4"
+          >
+            <div>
+              <h3
+                id="scheduler-col-gemini"
+                className="border-b-2 border-[#0B0B0F] pb-2 mb-3 text-xs font-bold uppercase tracking-wider text-[#B49BF7]"
+              >
+                3. Auto-Run Gemini Web
+              </h3>
 
-            <div className="space-y-3">
+              <div className="space-y-3">
               <div className="rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-3 py-2.5">
                 <NeoToggle
                   id="scheduler-auto-analyze-toggle"
@@ -577,18 +602,21 @@ export function SchedulerPanel({
                   </p>
                 )}
               </div>
+              </div>
             </div>
 
-            <NeoButton
-              type="submit"
-              variant="yellow"
-              fullWidth
-              loading={saving}
-              leftIcon={<Save className="h-4 w-4" strokeWidth={2.5} />}
-            >
-              Simpan Konfigurasi Jadwal
-            </NeoButton>
-          </fieldset>
+            <div className="pt-3">
+              <NeoButton
+                type="submit"
+                variant="yellow"
+                fullWidth
+                loading={saving}
+                leftIcon={<Save className="h-4 w-4" strokeWidth={2.5} />}
+              >
+                Simpan Konfigurasi Jadwal
+              </NeoButton>
+            </div>
+          </section>
         </div>
 
         {feedback ? (

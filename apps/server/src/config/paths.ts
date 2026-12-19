@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { env, REPO_ROOT } from './env.js';
 
-export type BrowserPlatform = 'gemini' | 'threads' | 'x';
+export type BrowserPlatform = 'gemini' | 'threads' | 'x' | 'reddit';
 
 const dataDir = path.resolve(REPO_ROOT, env.DATA_DIR);
 
