@@ -516,7 +516,326 @@ async function run(): Promise<void> {
       assert.fail(`Reddit Run #1 failed unexpectedly: ${redditSse1.terminalStatus.error ?? 'unknown error'}`);
     }
 
-    // 7. Database-level uniqueness check & Global SSE check
+    // 7. Reddit strict subreddit filter + modern HTML/ad exclusion + Playwright multi-subreddit E2E
+    {
+      const {
+        buildModernRedditHtmlUrl,
+        extractSubredditAndPostIdFromUrl,
+        isAllowedRedditSubreddit,
+        scrapeRedditViaPlaywright,
+      } = await import('../scrapers/reddit.js');
+
+      // 7a. Unit assertions on URL builder, permalink validator, and strict subreddit filter
+      const modernUrl = buildModernRedditHtmlUrl({
+        subreddits: ['indonesia', 'indotech'],
+        searchQuery: 'aplikasi kasir',
+        sort: 'new',
+        timeFilter: 'year',
+      });
+      assert.ok(
+        modernUrl.startsWith('https://www.reddit.com/r/indonesia/search/?'),
+        `Expected single-subreddit modern URL, got: ${modernUrl}`
+      );
+      assert.ok(modernUrl.includes('type=posts'), `Expected type=posts in modern URL: ${modernUrl}`);
+      assert.ok(!modernUrl.includes('indonesia+indotech'), `Modern URL must not combine +: ${modernUrl}`);
+
+      assert.equal(
+        extractSubredditAndPostIdFromUrl('/r/hexastack/'),
+        null,
+        'Community link /r/hexastack/ must be rejected'
+      );
+      assert.equal(
+        extractSubredditAndPostIdFromUrl('https://www.reddit.com/user/advertiser/comments/ad123/promo/'),
+        null,
+        'User-profile ad link /user/.../comments/... must be rejected'
+      );
+      const validParsed = extractSubredditAndPostIdFromUrl(
+        'https://www.reddit.com/r/Indonesia/comments/abc123/butuh_aplikasi/?utm_source=test'
+      );
+      assert.deepEqual(validParsed, { subreddit: 'Indonesia', postId: 'abc123' });
+
+      assert.equal(
+        isAllowedRedditSubreddit('hexastack', ['Indonesia', 'IndoTech']),
+        false,
+        'Foreign subreddit r/hexastack must be rejected'
+      );
+      assert.equal(
+        isAllowedRedditSubreddit('indonesia', ['Indonesia', 'IndoTech']),
+        true,
+        'Case-insensitive match for r/indonesia must pass'
+      );
+      assert.equal(
+        isAllowedRedditSubreddit('INDOTECH', ['Indonesia', 'IndoTech']),
+        true,
+        'Case-insensitive match for r/INDOTECH must pass'
+      );
+      assert.equal(
+        isAllowedRedditSubreddit('', ['Indonesia']),
+        false,
+        'Empty subreddit must be rejected when target subreddits are specified'
+      );
+
+      // 7b. Real Chromium Playwright E2E test against local mock Reddit server
+      let homeHits = 0;
+      let combinedUrlHits = 0;
+      let indoJsonSawCookie = false;
+      let modernSearchSawTypePosts = false;
+      let indoFinishTime = 0;
+      let indotechStartTime = 0;
+
+      const mockPwRedditServer = http.createServer((req, res) => {
+        const reqUrl = req.url ?? '/';
+        const parsed = new URL(reqUrl, 'http://127.0.0.1');
+
+        if (parsed.pathname.includes('+')) {
+          combinedUrlHits += 1;
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('Combined multi-subreddit URL is forbidden in Playwright path');
+          return;
+        }
+
+        // Warmup homepage (must be called exactly once per run)
+        if (parsed.pathname === '/') {
+          homeHits += 1;
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Set-Cookie': 'reddit_mock_sess=1; Path=/',
+          });
+          res.end('<!doctype html><html><body><main><h1>Reddit Home</h1></main></body></html>');
+          return;
+        }
+
+        // r/indonesia .json -> returns 403 to verify diagnostic log & HTML fallback
+        if (parsed.pathname === '/r/indonesia/search.json') {
+          const cookieHeader = String(req.headers.cookie ?? '');
+          if (cookieHeader.includes('reddit_mock_sess=1')) {
+            indoJsonSawCookie = true;
+          }
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Forbidden', error: 403 }));
+          return;
+        }
+
+        // old.reddit.com fallback for r/indonesia -> only ad + foreign subreddit (must collect 0)
+        if (parsed.pathname === '/old/r/indonesia/search') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html>
+<html>
+  <body>
+    <div class="search-result promoted">
+      <a class="search-title" href="/r/indonesia/comments/oldad1/iklan_lama/">Iklan Old Reddit</a>
+    </div>
+    <div class="search-result">
+      <a class="search-title" href="/r/hexastack/comments/oldhex1/foreign_old/">HexaStack Old Foreign</a>
+      <a class="search-subreddit-link" href="/r/hexastack/">r/hexastack</a>
+    </div>
+  </body>
+</html>`);
+          return;
+        }
+
+        // www.reddit.com modern HTML fallback for r/indonesia (must include type=posts)
+        if (parsed.pathname === '/r/indonesia/search/') {
+          if (parsed.searchParams.get('type') === 'posts') {
+            modernSearchSawTypePosts = true;
+          }
+          indoFinishTime = Date.now();
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html>
+<html>
+  <body style="min-height: 3600px">
+    <header>
+      <a href="/r/indonesia/comments/hdr999/header_link/">Header Link Must Be Ignored</a>
+    </header>
+    <nav>
+      <a href="/r/indonesia/comments/nav999/nav_link/">Nav Link Must Be Ignored</a>
+    </nav>
+    <aside>
+      <div data-testid="community-card">
+        <a href="/r/hexastack/">r/hexastack</a>
+        <p>15rb pemain bulanan</p>
+      </div>
+      <a href="/r/indonesia/comments/aside999/sidebar_post/">Sidebar Post Must Be Ignored</a>
+    </aside>
+    <main id="results-main">
+      <shreddit-ad-post id="t3_ad1" permalink="/r/indonesia/comments/ad1/iklan_game/">
+        <a slot="title" href="/r/indonesia/comments/ad1/iklan_game/">Main HexaStack Sekarang!</a>
+        <div slot="text-body"><p>20rb pemain bulanan</p></div>
+      </shreddit-ad-post>
+
+      <shreddit-post id="t3_promo3" promoted="true" permalink="/r/indonesia/comments/promo3/ad_post/" post-title="Promoted Shreddit Post"></shreddit-post>
+
+      <div data-testid="search-post-with-content-preview">
+        <span>Dipromosikan</span>
+        <a data-testid="post-title" href="/r/indonesia/comments/promo2/promo_app/">Aplikasi Promo Dipromosikan</a>
+        <p>Diskon besar hari ini</p>
+      </div>
+
+      <div data-testid="search-community">
+        <a href="/r/indonesia/">r/indonesia • 500rb anggota</a>
+        <a href="/r/hexastack/">r/hexastack • 12rb pemain bulanan</a>
+      </div>
+
+      <div data-testid="search-post-with-content-preview">
+        <a data-testid="post-title" href="/r/hexastack/comments/hex123/hexastack_game/">HexaStack 12rb pemain bulanan</a>
+        <p>Game puzzle seru di subreddit asing</p>
+      </div>
+
+      <div data-testid="search-post-with-content-preview">
+        <search-telemetry-tracker>
+          <a data-testid="post-title" href="/r/indonesia/comments/indo101/aplikasi_umkm/">
+            <span data-testid="post-title-text">Rekomendasi aplikasi catatan keuangan UMKM offline?</span>
+          </a>
+          <a href="/r/indonesia/comments/indo101/aplikasi_umkm/">
+            <p data-testid="search-post-body">Aplikasi yang sekarang penuh iklan dan harus online terus.</p>
+          </a>
+          <faceplate-timeago ts="2026-12-19T05:00:00.000Z"></faceplate-timeago>
+        </search-telemetry-tracker>
+      </div>
+    </main>
+    <footer>
+      <a href="/r/indonesia/comments/ftr999/footer_link/">Footer Link Must Be Ignored</a>
+    </footer>
+    <script>
+      let injected = false;
+      window.addEventListener('scroll', () => {
+        if (injected || window.scrollY < 200) return;
+        injected = true;
+        const post = document.createElement('shreddit-post');
+        post.setAttribute('id', 't3_indo102');
+        post.setAttribute('permalink', '/r/indonesia/comments/indo102/pos_warung/');
+        post.setAttribute('post-title', 'Butuh POS warung simpel tanpa langganan');
+        post.setAttribute('subreddit-prefixed-name', 'r/indonesia');
+        post.innerHTML = '<div slot="text-body"><p>Susah rekap stok harian di HP.</p></div>';
+        document.getElementById('results-main').appendChild(post);
+      });
+    </script>
+  </body>
+</html>`);
+          return;
+        }
+
+        // r/indotech .json -> returns 200 with 1 valid r/indotech post + 1 foreign r/hexastack post
+        if (parsed.pathname === '/r/indotech/search.json') {
+          indotechStartTime = Date.now();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              kind: 'Listing',
+              data: {
+                after: null,
+                children: [
+                  {
+                    kind: 't3',
+                    data: {
+                      id: 'tech201',
+                      name: 't3_tech201',
+                      subreddit: 'indotech',
+                      title: 'Tools monitoring home server ringan untuk Linux?',
+                      selftext: 'Butuh dashboard lokal tanpa cloud.',
+                      permalink: '/r/indotech/comments/tech201/monitoring_homeserver/',
+                      score: 37,
+                      created_utc: 1766100000,
+                    },
+                  },
+                  {
+                    kind: 't3',
+                    data: {
+                      id: 'hex999',
+                      name: 't3_hex999',
+                      subreddit: 'hexastack',
+                      title: 'HexaStack foreign post leaked into listing',
+                      selftext: 'Should be rejected by strict subreddit filter.',
+                      permalink: '/r/hexastack/comments/hex999/foreign_leak/',
+                      score: 99,
+                      created_utc: 1766100100,
+                    },
+                  },
+                ],
+              },
+            })
+          );
+          return;
+        }
+
+        res.writeHead(404);
+        res.end('Not found');
+      });
+
+      await new Promise<void>((resolve) => {
+        mockPwRedditServer.listen(0, '127.0.0.1', () => resolve());
+      });
+      const pwMockAddr = mockPwRedditServer.address() as AddressInfo;
+      const pwMockBase = `http://127.0.0.1:${pwMockAddr.port}`;
+      const pwLogs: string[] = [];
+
+      try {
+        const pwPosts = await scrapeRedditViaPlaywright({
+          subreddits: ['indonesia', 'indotech'],
+          searchQuery: 'aplikasi kasir',
+          sort: 'new',
+          timeFilter: 'year',
+          pageLimit: 25,
+          maxPages: 1,
+          maxItems: 5,
+          baseUrl: pwMockBase,
+          targetDesc: 'r/indonesia+indotech',
+          log: (message) => {
+            pwLogs.push(message);
+          },
+        });
+
+        assert.equal(homeHits, 1, `Expected homepage warmup exactly once, got ${homeHits}`);
+        assert.equal(combinedUrlHits, 0, `Expected 0 combined + URLs in Playwright, got ${combinedUrlHits}`);
+        assert.equal(
+          indoJsonSawCookie,
+          true,
+          'Expected same-origin fetch to send session cookie from homepage warmup'
+        );
+        assert.equal(
+          modernSearchSawTypePosts,
+          true,
+          'Expected www.reddit.com search fallback to include type=posts'
+        );
+        const subDelayMs = indotechStartTime - indoFinishTime;
+        assert.ok(
+          subDelayMs >= 1500,
+          `Expected >= 1500ms polite delay before switching to r/indotech, got ${subDelayMs}ms`
+        );
+
+        assert.ok(
+          pwLogs.some((l) => l.includes('status=403') && l.includes('validJson=false')),
+          `Expected diagnostic .json 403 log, got: ${pwLogs.join(' | ')}`
+        );
+        assert.ok(
+          pwLogs.some((l) => l.includes('status=200') && l.includes('validJson=true') && l.includes('children=2')),
+          `Expected diagnostic .json 200 children=2 log, got: ${pwLogs.join(' | ')}`
+        );
+
+        const actualIds = pwPosts.map((p) => p.external_id);
+        assert.deepEqual(
+          actualIds,
+          ['t3_indo101', 't3_indo102', 't3_tech201'],
+          `Expected only valid target-subreddit posts without ads/foreign subs, got: ${JSON.stringify(actualIds)}`
+        );
+        assert.ok(
+          pwPosts.every((p) => !/hexastack|pemain bulanan|Dipromosikan|Header Link|Nav Link|Sidebar Post|Footer Link/i.test(p.content)),
+          'Output must not contain any foreign subreddit, ad, or layout noise'
+        );
+        assert.ok(
+          pwPosts[0].content.includes('penuh iklan'),
+          'Genuine user complaint mentioning "iklan" in post body must be preserved'
+        );
+
+        console.log(
+          `[smoke:phase2] PASS: Reddit Playwright per-subreddit split, same-origin .json diagnostics, type=posts + scroll, shreddit-ad-post/sidebar exclusion & strict subreddit filter verified (${pwPosts.length} valid posts, 0 ads/foreign subs)`
+        );
+      } finally {
+        await new Promise<void>((resolve) => mockPwRedditServer.close(() => resolve()));
+      }
+    }
+
+    // 8. Database-level uniqueness check & Global SSE check
     const dupRows = sqlite
       .prepare(
         `SELECT source, external_id, COUNT(*) AS cnt
@@ -536,7 +855,7 @@ async function run(): Promise<void> {
     await globalStreamPromise;
     await new Promise<void>((resolve) => server.close(() => resolve()));
     sqlite.close();
-    fs.rmSync(smokeDir, { recursive: true, force: true });
+    fs.rmSync(smokeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
   }
 }
 
