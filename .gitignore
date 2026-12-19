@@ -1,30 +1,22 @@
-node_modules/
-dist/
-.env
-.env.*
-!.env.example
-data/
-*.tsbuildinfo
-*.log
-.DS_Store
-Thumbs.db
-
 # Dependencies
 node_modules/
 
 # Build output
 dist/
 build/
+apps/web/.vite/
 *.tsbuildinfo
 
 # Environment variables (tetap simpan .env.example di Git)
 .env
+.env.*
 .env.local
 .env.*.local
 !.env.example
 
 # Data persisten, SQLite & sesi login Playwright (WAJIB)
 data/
+browser-profile/
 *.db
 *.db-journal
 *.db-shm
@@ -44,4 +36,10 @@ desktop.ini
 .vscode/
 .idea/
 
+# Local agent & workspace notes
 AGENTS.md
+asnapshots/
+snapshot-*.md
+.agents/
+.agent/
+pack-snapshots.ps1

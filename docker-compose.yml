@@ -1,0 +1,24 @@
+services:
+  athena-scraper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: athena-scraper
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-3001}:3001"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3001
+      DATA_DIR: /app/data
+      PLAYWRIGHT_HEADLESS: "true"
+      PLAYWRIGHT_NO_SANDBOX: "true"
+      TZ: Asia/Jakarta
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-http://localhost:${PORT:-3001},http://127.0.0.1:${PORT:-3001},http://${BIND_HOST:-127.0.0.1}:${PORT:-3001}}"
+      ATHENA_BASIC_AUTH: "${ATHENA_BASIC_AUTH:-}"
+    volumes:
+      - ./data:/app/data
+    mem_limit: 2g
+    shm_size: 1gb

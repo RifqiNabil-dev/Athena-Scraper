@@ -164,6 +164,11 @@ async function run(): Promise<void> {
       assert.equal(body.analyzedPosts, 0, 'Expected 0 analyzedPosts initially');
       assert.equal(body.profileExists, false, 'Expected profileExists=false before login:gemini');
       assert.equal(body.geminiProfile.exists, false, 'Expected geminiProfile.exists=false');
+      assert.equal(
+        body.geminiProfile.path,
+        'browser-profile/gemini',
+        'Expected safe relative path on geminiProfile.path'
+      );
       assert.equal(body.browserLock.locked, false, 'Expected browserLock.locked=false');
       console.log('[smoke:phase3] PASS: GET /api/analyze/status reports initial state without creating profile folder');
     }

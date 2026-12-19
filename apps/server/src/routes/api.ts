@@ -29,6 +29,11 @@ import {
   type JobStatusPayload,
   type RunJobInput,
 } from '../services/jobRunner.js';
+import {
+  getSchedulerState,
+  SchedulerValidationError,
+  updateSchedulerConfig,
+} from '../services/scheduler.js';
 import { analyzeRouter } from './analyze.js';
 
 export const apiRouter = Router();
@@ -325,6 +330,30 @@ apiRouter.get('/social/status', (_req, res, next) => {
       browserLock: getBrowserLockState(),
     });
   } catch (err) {
+    next(err);
+  }
+});
+
+apiRouter.get('/scheduler', (_req, res, next) => {
+  try {
+    res.status(200).json(getSchedulerState());
+  } catch (err) {
+    next(err);
+  }
+});
+
+apiRouter.put('/scheduler', (req, res, next) => {
+  try {
+    const updatedState = updateSchedulerConfig(req.body);
+    res.status(200).json(updatedState);
+  } catch (err) {
+    if (err instanceof SchedulerValidationError) {
+      res.status(400).json({
+        error: err.message,
+        details: err.flattened,
+      });
+      return;
+    }
     next(err);
   }
 });

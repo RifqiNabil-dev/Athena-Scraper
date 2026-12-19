@@ -12,10 +12,12 @@ import {
   fetchAnalyzeStatus,
   fetchHealth,
   fetchIdeas,
+  fetchScheduler,
   fetchSocialStatus,
   type AnalyzeStatusPayload,
   type AppIdeaItem,
   type HealthPayload,
+  type SchedulerStatePayload,
   type SocialStatusPayload,
 } from './lib/api';
 
@@ -25,6 +27,7 @@ export default function App() {
   const [health, setHealth] = useState<HealthPayload | null>(null);
   const [analyzeStatus, setAnalyzeStatus] = useState<AnalyzeStatusPayload | null>(null);
   const [socialStatus, setSocialStatus] = useState<SocialStatusPayload | null>(null);
+  const [schedulerState, setSchedulerState] = useState<SchedulerStatePayload | null>(null);
   const [ideas, setIdeas] = useState<AppIdeaItem[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -39,16 +42,18 @@ export default function App() {
     }
 
     try {
-      const [healthRes, statusRes, socialRes, ideasRes] = await Promise.all([
+      const [healthRes, statusRes, socialRes, schedulerRes, ideasRes] = await Promise.all([
         fetchHealth(),
         fetchAnalyzeStatus(),
         fetchSocialStatus(),
+        fetchScheduler(),
         fetchIdeas({ limit: 200 }),
       ]);
 
       setHealth(healthRes);
       setAnalyzeStatus(statusRes);
       setSocialStatus(socialRes);
+      setSchedulerState(schedulerRes);
       setIdeas(ideasRes.data);
       setCategories(ideasRes.categories);
       setConnectionState('connected');
@@ -111,10 +116,12 @@ export default function App() {
               <ScrapeConsoleTab
                 analyzeStatus={analyzeStatus}
                 socialStatus={socialStatus}
+                schedulerState={schedulerState}
                 logs={logs}
                 sseState={sseState}
                 onClearLogs={clearLogs}
                 onRefreshData={() => void refreshDashboard(false)}
+                onSchedulerUpdated={setSchedulerState}
               />
             </div>
           ) : (

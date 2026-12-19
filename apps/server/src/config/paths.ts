@@ -10,6 +10,7 @@ export const paths = {
   repoRoot: REPO_ROOT,
   dataDir,
   dbFile: path.join(dataDir, 'app.db'),
+  schedulerFile: path.join(dataDir, 'scheduler.json'),
   browserProfileDir: path.join(dataDir, 'browser-profile'),
   webDistDir: path.resolve(REPO_ROOT, 'apps', 'web', 'dist'),
 } as const;

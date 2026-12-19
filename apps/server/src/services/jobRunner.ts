@@ -194,7 +194,10 @@ function saveRawPostsWithDedupe(
   };
 }
 
-export function startScrapeJob(input: RunJobInput): ScrapeJob {
+export function startScrapeJobWithCompletion(input: RunJobInput): {
+  job: ScrapeJob;
+  completion: Promise<JobStatusPayload>;
+} {
   const queryOrTarget = formatQueryOrTarget(input);
   const createdAt = new Date().toISOString();
 
@@ -225,15 +228,19 @@ export function startScrapeJob(input: RunJobInput): ScrapeJob {
     finished_at: null,
   });
 
-  void runJobInBackground(job.id, input);
+  const completion = runJobInBackground(job.id, input);
 
-  return job;
+  return { job, completion };
+}
+
+export function startScrapeJob(input: RunJobInput): ScrapeJob {
+  return startScrapeJobWithCompletion(input).job;
 }
 
 async function runJobInBackground(
   jobId: number,
   input: RunJobInput
-): Promise<void> {
+): Promise<JobStatusPayload> {
   const onLog = (
     message: string,
     level: LogLevel = 'info',
@@ -309,7 +316,7 @@ async function runJobInBackground(
       }
     );
 
-    emitJobStatus({
+    const completedPayload: JobStatusPayload = {
       jobId,
       source: input.source,
       status: 'completed',
@@ -317,7 +324,10 @@ async function runJobInBackground(
       inserted_count: insertedCount,
       duplicate_count: duplicateCount,
       finished_at: finishedAt,
-    });
+    };
+
+    emitJobStatus(completedPayload);
+    return completedPayload;
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
     const finishedAt = new Date().toISOString();
@@ -335,13 +345,15 @@ async function runJobInBackground(
     }
 
     emitJobLog(jobId, input.source, `Job #${jobId} failed: ${errorMessage}`, 'error');
-    emitJobStatus({
+    const failedPayload: JobStatusPayload = {
       jobId,
       source: input.source,
       status: 'failed',
       items_found: 0,
       error: errorMessage,
       finished_at: finishedAt,
-    });
+    };
+    emitJobStatus(failedPayload);
+    return failedPayload;
   }
 }

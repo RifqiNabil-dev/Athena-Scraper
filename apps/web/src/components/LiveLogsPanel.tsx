@@ -17,6 +17,7 @@ function formatLogTime(iso: string): string {
 
 function getSourceColorClass(source: string): string {
   const s = source.toLowerCase();
+  if (s.includes('scheduler')) return 'text-[#F4D35E]';
   if (s.includes('gemini')) return 'text-[#B49BF7]';
   if (s.includes('playstore')) return 'text-[#5ED3C6]';
   if (s.includes('reddit')) return 'text-[#F07178]';

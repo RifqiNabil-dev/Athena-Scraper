@@ -275,15 +275,23 @@ async function run(): Promise<void> {
       assert.equal(res.status, 200, 'Expected 200 on GET /api/social/status');
       const body = (await res.json()) as {
         maxItemsCap: number;
-        threads: { exists: boolean; initialized: boolean };
-        x: { exists: boolean; initialized: boolean };
+        profiles: {
+          threads: { path: string };
+          x: { path: string };
+        };
+        threads: { exists: boolean; initialized: boolean; path: string };
+        x: { exists: boolean; initialized: boolean; path: string };
         browserLock: { locked: boolean };
       };
       assert.equal(body.maxItemsCap, 50, 'Expected maxItemsCap=50');
       assert.equal(body.threads.exists, false, 'Expected threads.exists=false initially');
       assert.equal(body.threads.initialized, false, 'Expected threads.initialized=false initially');
+      assert.equal(body.threads.path, 'browser-profile/threads', 'Expected safe relative threads profile path');
+      assert.equal(body.profiles.threads.path, 'browser-profile/threads');
       assert.equal(body.x.exists, false, 'Expected x.exists=false initially');
       assert.equal(body.x.initialized, false, 'Expected x.initialized=false initially');
+      assert.equal(body.x.path, 'browser-profile/x', 'Expected safe relative x profile path');
+      assert.equal(body.profiles.x.path, 'browser-profile/x');
       assert.equal(body.browserLock.locked, false, 'Expected browserLock.locked=false');
       assert.equal(
         fs.existsSync(resolveBrowserProfilePath('threads')),

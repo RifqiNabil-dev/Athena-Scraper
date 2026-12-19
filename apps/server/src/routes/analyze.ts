@@ -91,7 +91,7 @@ analyzeRouter.get('/status', (_req, res, next) => {
       geminiProfile: {
         exists: profileExists,
         initialized: profileInitialized,
-        path: profilePath,
+        path: 'browser-profile/gemini',
       },
       browserLock: getBrowserLockState(),
     });

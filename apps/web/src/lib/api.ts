@@ -36,6 +36,74 @@ export interface SocialStatusPayload {
   };
 }
 
+export type SchedulerSource = 'playstore' | 'reddit' | 'threads' | 'x';
+export type SchedulerRunStatus = 'idle' | 'running' | 'completed' | 'failed';
+
+export interface SchedulerConfig {
+  enabled: boolean;
+  cronExpression: string;
+  timezone: string;
+  source: SchedulerSource;
+  target: string;
+  playstoreMode: 'auto' | 'appId' | 'search';
+  minRating: number;
+  maxRating: number;
+  lang: string;
+  country: string;
+  redditSubreddits: string;
+  redditSort: 'relevance' | 'hot' | 'top' | 'new' | 'comments';
+  redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
+  maxItems: number;
+  autoAnalyze: boolean;
+  analyzeLimit: number;
+  lastRunAt: string | null;
+  lastRunStatus: SchedulerRunStatus;
+  lastRunSummary: string | null;
+  lastScrapeJobId: number | null;
+  lastAnalyzeJobId: number | null;
+  updatedAt: string;
+}
+
+export interface SchedulerRuntimeInfo {
+  taskScheduled: boolean;
+  isRunning: boolean;
+  nextRunAt: string | null;
+  configPath: string;
+  browserLock: {
+    locked: boolean;
+    activeHolder: string | null;
+    activeSince?: string | null;
+    queueLength: number;
+  };
+}
+
+export interface SchedulerStatePayload {
+  data: SchedulerConfig;
+  runtime: SchedulerRuntimeInfo;
+}
+
+export type UpdateSchedulerInput = Partial<
+  Pick<
+    SchedulerConfig,
+    | 'enabled'
+    | 'cronExpression'
+    | 'timezone'
+    | 'source'
+    | 'target'
+    | 'playstoreMode'
+    | 'minRating'
+    | 'maxRating'
+    | 'lang'
+    | 'country'
+    | 'redditSubreddits'
+    | 'redditSort'
+    | 'redditTimeFilter'
+    | 'maxItems'
+    | 'autoAnalyze'
+    | 'analyzeLimit'
+  >
+>;
+
 export interface AnalyzeStatusPayload {
   pendingPosts: number;
   analyzedPosts: number;
@@ -283,6 +351,19 @@ export function fetchAnalyzeStatus(): Promise<AnalyzeStatusPayload> {
 
 export function fetchSocialStatus(): Promise<SocialStatusPayload> {
   return requestJson<SocialStatusPayload>('/api/social/status');
+}
+
+export function fetchScheduler(): Promise<SchedulerStatePayload> {
+  return requestJson<SchedulerStatePayload>('/api/scheduler');
+}
+
+export function updateScheduler(
+  payload: UpdateSchedulerInput
+): Promise<SchedulerStatePayload> {
+  return requestJson<SchedulerStatePayload>('/api/scheduler', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
 }
 
 export function fetchIdeas(params?: {

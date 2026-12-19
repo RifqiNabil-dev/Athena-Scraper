@@ -85,7 +85,7 @@ export function getSocialProfileStatus(platform: SocialPlatform): SocialProfileS
     platform,
     exists,
     initialized,
-    path: profilePath,
+    path: `browser-profile/${platform}`,
     loginCommand: getSocialLoginCommand(platform),
   };
 }

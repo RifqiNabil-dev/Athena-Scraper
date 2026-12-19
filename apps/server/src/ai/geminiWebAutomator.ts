@@ -5,7 +5,7 @@ import { getBrowserProfilePath } from '../config/paths.js';
 import { db, scrapeJobs, type ScrapeJob } from '../db/index.js';
 import type { LogLevel } from '../scrapers/types.js';
 import { withBrowserLock } from '../services/browserLock.js';
-import { emitJobLog, emitJobStatus } from '../services/jobRunner.js';
+import { emitJobLog, emitJobStatus, type JobStatusPayload } from '../services/jobRunner.js';
 import {
   importAnalysisResult,
   type ImportAnalysisSummary,
@@ -660,10 +660,10 @@ export async function runGeminiWebAnalysis(
   );
 }
 
-export function startGeminiAnalyzeJob(options?: {
+export function startGeminiAnalyzeJobWithCompletion(options?: {
   limit?: number;
   headless?: boolean;
-}): ScrapeJob {
+}): { job: ScrapeJob; completion: Promise<JobStatusPayload> } {
   const limit = clampAnalyzeLimit(options?.limit);
   const headless = options?.headless ?? env.PLAYWRIGHT_HEADLESS;
   const createdAt = new Date().toISOString();
@@ -696,7 +696,7 @@ export function startGeminiAnalyzeJob(options?: {
     finished_at: null,
   });
 
-  void (async () => {
+  const completion = (async (): Promise<JobStatusPayload> => {
     try {
       const result = await runGeminiWebAnalysis({
         limit,
@@ -716,13 +716,15 @@ export function startGeminiAnalyzeJob(options?: {
         .where(eq(scrapeJobs.id, job.id))
         .run();
 
-      emitJobStatus({
+      const completedPayload: JobStatusPayload = {
         jobId: job.id,
         source: 'gemini',
         status: 'completed',
         items_found: itemsProcessed,
         finished_at: finishedAt,
-      });
+      };
+      emitJobStatus(completedPayload);
+      return completedPayload;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       const finishedAt = new Date().toISOString();
@@ -740,16 +742,25 @@ export function startGeminiAnalyzeJob(options?: {
       }
 
       emitJobLog(job.id, 'gemini', `Job #${job.id} failed: ${errorMessage}`, 'error');
-      emitJobStatus({
+      const failedPayload: JobStatusPayload = {
         jobId: job.id,
         source: 'gemini',
         status: 'failed',
         items_found: 0,
         error: errorMessage,
         finished_at: finishedAt,
-      });
+      };
+      emitJobStatus(failedPayload);
+      return failedPayload;
     }
   })();
 
-  return job;
+  return { job, completion };
+}
+
+export function startGeminiAnalyzeJob(options?: {
+  limit?: number;
+  headless?: boolean;
+}): ScrapeJob {
+  return startGeminiAnalyzeJobWithCompletion(options).job;
 }

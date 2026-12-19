@@ -1,0 +1,16 @@
+node_modules
+apps/*/node_modules
+dist
+apps/*/dist
+data
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+playwright-report
+test-results
+.vscode
+.idea

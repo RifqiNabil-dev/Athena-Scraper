@@ -25,19 +25,23 @@ import {
   type AnalysisImportIssue,
   type AnalyzeStatusPayload,
   type ImportAnalysisSummary,
+  type SchedulerStatePayload,
   type SocialPlatform,
   type SocialStatusPayload,
 } from '../lib/api';
 import { LiveLogsPanel } from './LiveLogsPanel';
+import { SchedulerPanel } from './SchedulerPanel';
 import { NeoBadge, NeoButton, NeoCard, NeoToggle } from './ui';
 
 export interface ScrapeConsoleTabProps {
   analyzeStatus: AnalyzeStatusPayload | null;
   socialStatus: SocialStatusPayload | null;
+  schedulerState: SchedulerStatePayload | null;
   logs: DisplayLogItem[];
   sseState: SseConnectionState;
   onClearLogs: () => void;
   onRefreshData: () => void;
+  onSchedulerUpdated: (nextState: SchedulerStatePayload) => void;
 }
 
 type ScraperSource = 'playstore' | 'reddit' | SocialPlatform;
@@ -74,10 +78,12 @@ async function copyTextWithFallback(text: string): Promise<boolean> {
 export function ScrapeConsoleTab({
   analyzeStatus,
   socialStatus,
+  schedulerState,
   logs,
   sseState,
   onClearLogs,
   onRefreshData,
+  onSchedulerUpdated,
 }: ScrapeConsoleTabProps) {
   // Scraper Form state
   const [source, setSource] = useState<ScraperSource>('playstore');
@@ -337,7 +343,8 @@ export function ScrapeConsoleTab({
   };
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
       {/* Left Column: Scraper Form + Gemini Web AI Analyzer */}
       <div className="space-y-6 lg:col-span-5">
         {/* Top Left: Scraper Form */}
@@ -685,7 +692,7 @@ export function ScrapeConsoleTab({
                           )}
                         </div>
                         <p className="mt-1 truncate font-mono text-[10px] text-[#A6A4B0]">
-                          browser-profile/{item.id}
+                          {item.info?.path ?? `browser-profile/${item.id}`}
                         </p>
                       </div>
                     );
@@ -891,7 +898,7 @@ export function ScrapeConsoleTab({
                 )}
               </div>
               <p className="mt-1 truncate font-mono text-[10px] text-[#A6A4B0]">
-                browser-profile/gemini
+                {analyzeStatus?.geminiProfile.path ?? 'browser-profile/gemini'}
               </p>
             </div>
           </div>
@@ -1127,6 +1134,13 @@ export function ScrapeConsoleTab({
       <div className="lg:col-span-7">
         <LiveLogsPanel logs={logs} connectionState={sseState} onClear={onClearLogs} />
       </div>
+      </div>
+
+      {/* Full-Width Auto Scheduler Panel */}
+      <SchedulerPanel
+        schedulerState={schedulerState}
+        onSchedulerUpdated={onSchedulerUpdated}
+      />
     </div>
   );
 }
