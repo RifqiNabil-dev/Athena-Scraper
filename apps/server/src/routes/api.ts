@@ -13,7 +13,13 @@ import {
   type PainPoint,
   type RawPost,
 } from '../db/index.js';
+import {
+  DEFAULT_SOCIAL_MAX_ITEMS,
+  getAllSocialProfilesStatus,
+  SOCIAL_MAX_ITEMS_CAP,
+} from '../scrapers/playwrightSocial.js';
 import { buildRedditSearchQuery, parseSubreddits } from '../scrapers/reddit.js';
+import { getBrowserLockState } from '../services/browserLock.js';
 import {
   getGlobalLogs,
   getJobLogs,
@@ -69,8 +75,36 @@ const redditRunSchema = z.object({
   maxItems: z.coerce.number().int().min(1).max(500).default(50),
 });
 
+const socialRunCommonFields = {
+  keyword: z.string().trim().optional(),
+  query: z.string().trim().optional(),
+  target: z.string().trim().optional(),
+  maxItems: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .default(DEFAULT_SOCIAL_MAX_ITEMS)
+    .transform((v) => Math.min(SOCIAL_MAX_ITEMS_CAP, v)),
+  headless: z.boolean().optional(),
+};
+
+const threadsRunSchema = z.object({
+  source: z.literal('threads'),
+  ...socialRunCommonFields,
+});
+
+const xRunSchema = z.object({
+  source: z.literal('x'),
+  ...socialRunCommonFields,
+});
+
 const runJobSchema = z
-  .discriminatedUnion('source', [playStoreRunSchema, redditRunSchema])
+  .discriminatedUnion('source', [
+    playStoreRunSchema,
+    redditRunSchema,
+    threadsRunSchema,
+    xRunSchema,
+  ])
   .superRefine((data, ctx) => {
     if (data.source === 'playstore') {
       const resolvedTarget = (data.target || data.appId || data.keyword || data.query || '').trim();
@@ -86,6 +120,18 @@ const runJobSchema = z
           code: z.ZodIssueCode.custom,
           path: ['minRating'],
           message: 'minRating cannot be greater than maxRating',
+        });
+      }
+      return;
+    }
+
+    if (data.source === 'threads' || data.source === 'x') {
+      const resolvedKeyword = (data.keyword || data.query || data.target || '').trim();
+      if (!resolvedKeyword) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['keyword'],
+          message: `${data.source === 'threads' ? 'Threads' : 'X'} requires a search keyword`,
         });
       }
       return;
@@ -268,6 +314,21 @@ apiRouter.get('/health', (_req, res, next) => {
   }
 });
 
+apiRouter.get('/social/status', (_req, res, next) => {
+  try {
+    const profiles = getAllSocialProfilesStatus();
+    res.status(200).json({
+      maxItemsCap: SOCIAL_MAX_ITEMS_CAP,
+      profiles,
+      threads: profiles.threads,
+      x: profiles.x,
+      browserLock: getBrowserLockState(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 apiRouter.post('/jobs/run', (req, res, next) => {
   try {
     const parsed = runJobSchema.safeParse(req.body);
@@ -299,6 +360,14 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         ratings: data.ratings,
         maxItems: data.maxItems,
         maxApps: data.maxApps,
+      };
+    } else if (data.source === 'threads' || data.source === 'x') {
+      const keyword = (data.keyword || data.query || data.target || '').trim();
+      jobInput = {
+        source: data.source,
+        keyword,
+        maxItems: data.maxItems,
+        headless: data.headless,
       };
     } else {
       jobInput = {

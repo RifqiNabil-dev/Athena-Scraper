@@ -15,7 +15,9 @@ import {
   fetchIdeaDetail,
   formatIdeaStatusLabel,
   formatShortDate,
+  formatSourceLabel,
   getSafeExternalUrl,
+  getSourceBadgeVariant,
   updateIdeaStatus,
   type AppIdeaDetail,
   type AppIdeaItem,
@@ -323,11 +325,11 @@ export function IdeaDetailModal({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <NeoBadge
-                              variant={isPlayStore ? 'mint' : 'coral'}
+                              variant={getSourceBadgeVariant(post.source)}
                               size="xs"
                               elevated={false}
                             >
-                              {isPlayStore ? 'Play Store' : post.source}
+                              {formatSourceLabel(post.source)}
                             </NeoBadge>
                             <span className="font-mono text-xs text-[#A6A4B0]">#{post.id}</span>
                             {post.rating_or_score !== null ? (

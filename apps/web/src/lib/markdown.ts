@@ -1,6 +1,7 @@
 import {
   formatIdeaStatusLabel,
   formatShortDate,
+  formatSourceLabel,
   getSafeExternalUrl,
   type AppIdeaDetail,
   type AppIdeaItem,
@@ -63,7 +64,7 @@ export function buildIdeaMarkdown(idea: AppIdeaDetail | AppIdeaItem): string {
     lines.push('');
   } else {
     sourcePosts.forEach((post, index) => {
-      const sourceLabel = post.source === 'playstore' ? 'Play Store' : post.source;
+      const sourceLabel = formatSourceLabel(post.source);
       const ratingLabel =
         post.rating_or_score !== null && post.rating_or_score !== undefined
           ? post.source === 'playstore'

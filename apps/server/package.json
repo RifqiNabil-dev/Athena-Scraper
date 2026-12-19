@@ -9,9 +9,11 @@
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "login:gemini": "tsx src/scripts/loginGemini.ts",
+    "login:social": "tsx src/scripts/loginSocial.ts",
     "smoke:phase2": "tsx src/scripts/smokePhase2.ts",
     "smoke:phase3": "tsx src/scripts/smokePhase3.ts",
-    "smoke:phase4": "tsx src/scripts/smokePhase4.ts"
+    "smoke:phase4": "tsx src/scripts/smokePhase4.ts",
+    "smoke:phase5": "tsx src/scripts/smokePhase5.ts"
   },
   "dependencies": {
     "better-sqlite3": "^11.8.1",

@@ -1,4 +1,4 @@
-export type ScrapeSource = 'playstore' | 'reddit';
+export type ScrapeSource = 'playstore' | 'reddit' | 'threads' | 'x';
 
 export type LogLevel = 'info' | 'warn' | 'error' | 'success';
 

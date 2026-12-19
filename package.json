@@ -14,9 +14,11 @@
     "typecheck": "npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck",
     "start": "npm --workspace=apps/server run start",
     "login:gemini": "npm --workspace=apps/server run login:gemini",
+    "login:social": "tsx apps/server/src/scripts/loginSocial.ts",
     "smoke:phase2": "npm --workspace=apps/server run smoke:phase2",
     "smoke:phase3": "npm --workspace=apps/server run smoke:phase3",
-    "smoke:phase4": "npm --workspace=apps/server run smoke:phase4"
+    "smoke:phase4": "npm --workspace=apps/server run smoke:phase4",
+    "smoke:phase5": "npm --workspace=apps/server run smoke:phase5"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

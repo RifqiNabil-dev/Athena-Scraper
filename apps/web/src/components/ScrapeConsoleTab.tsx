@@ -25,19 +25,24 @@ import {
   type AnalysisImportIssue,
   type AnalyzeStatusPayload,
   type ImportAnalysisSummary,
+  type SocialPlatform,
+  type SocialStatusPayload,
 } from '../lib/api';
 import { LiveLogsPanel } from './LiveLogsPanel';
 import { NeoBadge, NeoButton, NeoCard, NeoToggle } from './ui';
 
 export interface ScrapeConsoleTabProps {
   analyzeStatus: AnalyzeStatusPayload | null;
+  socialStatus: SocialStatusPayload | null;
   logs: DisplayLogItem[];
   sseState: SseConnectionState;
   onClearLogs: () => void;
   onRefreshData: () => void;
 }
 
-type ScraperSource = 'playstore' | 'reddit';
+type ScraperSource = 'playstore' | 'reddit' | SocialPlatform;
+
+const SOCIAL_MAX_ITEMS_CAP = 50;
 
 async function copyTextWithFallback(text: string): Promise<boolean> {
   try {
@@ -68,6 +73,7 @@ async function copyTextWithFallback(text: string): Promise<boolean> {
 
 export function ScrapeConsoleTab({
   analyzeStatus,
+  socialStatus,
   logs,
   sseState,
   onClearLogs,
@@ -85,6 +91,9 @@ export function ScrapeConsoleTab({
   const [redditKeywords, setRedditKeywords] = useState('');
   const [redditSort, setRedditSort] = useState<'new' | 'relevance' | 'top' | 'hot' | 'comments'>('new');
   const [redditTime, setRedditTime] = useState<'hour' | 'day' | 'week' | 'month' | 'year' | 'all'>('year');
+  const [socialKeyword, setSocialKeyword] = useState('');
+  const [socialHeadless, setSocialHeadless] = useState(true);
+  const [copiedSocialCmd, setCopiedSocialCmd] = useState<SocialPlatform | null>(null);
   const [maxItems, setMaxItems] = useState(50);
 
   const [scraping, setScraping] = useState(false);
@@ -123,7 +132,33 @@ export function ScrapeConsoleTab({
   const pendingPosts = analyzeStatus?.pendingPosts ?? 0;
   const profileReady = Boolean(analyzeStatus?.geminiProfile.initialized);
   const profileExists = Boolean(analyzeStatus?.geminiProfile.exists);
-  const browserLocked = Boolean(analyzeStatus?.browserLock.locked);
+  const browserLocked = Boolean(
+    analyzeStatus?.browserLock.locked || socialStatus?.browserLock.locked
+  );
+  const isSocialSource = source === 'threads' || source === 'x';
+  const socialCap = socialStatus?.maxItemsCap ?? SOCIAL_MAX_ITEMS_CAP;
+  const threadsProfile = socialStatus?.profiles?.threads ?? socialStatus?.threads ?? null;
+  const xProfile = socialStatus?.profiles?.x ?? socialStatus?.x ?? null;
+  const activeSocialProfile = source === 'threads' ? threadsProfile : source === 'x' ? xProfile : null;
+
+  const handleSelectSource = (nextSource: ScraperSource) => {
+    setSource(nextSource);
+    setScrapeFeedback(null);
+    if (nextSource === 'threads' || nextSource === 'x') {
+      setMaxItems((prev) => Math.max(1, Math.min(socialCap, prev || 30)));
+    }
+  };
+
+  const handleCopySocialLoginCommand = async (platform: SocialPlatform) => {
+    const cmd = `npm run login:social -- --platform=${platform}`;
+    const ok = await copyTextWithFallback(cmd);
+    if (ok) {
+      setCopiedSocialCmd(platform);
+      setTimeout(() => {
+        setCopiedSocialCmd((current) => (current === platform ? null : current));
+      }, 2000);
+    }
+  };
 
   const handleScrapeSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -144,6 +179,14 @@ export function ScrapeConsoleTab({
         });
         return;
       }
+    } else if (source === 'threads' || source === 'x') {
+      if (!socialKeyword.trim()) {
+        setScrapeFeedback({
+          type: 'error',
+          message: `Masukkan keyword pencarian untuk ${source === 'threads' ? 'Threads' : 'X'} terlebih dahulu.`,
+        });
+        return;
+      }
     } else if (!redditSubreddits.trim() && !redditKeywords.trim()) {
       setScrapeFeedback({
         type: 'error',
@@ -154,6 +197,7 @@ export function ScrapeConsoleTab({
 
     setScraping(true);
     try {
+      const clampedSocialMax = Math.max(1, Math.min(socialCap, Math.trunc(maxItems) || 30));
       const payload =
         source === 'playstore'
           ? {
@@ -166,14 +210,21 @@ export function ScrapeConsoleTab({
               country: psCountry,
               maxItems,
             }
-          : {
-              source: 'reddit' as const,
-              subreddits: redditSubreddits.trim() || undefined,
-              keywords: redditKeywords.trim() || undefined,
-              sort: redditSort,
-              timeFilter: redditTime,
-              maxItems,
-            };
+          : source === 'threads' || source === 'x'
+            ? {
+                source,
+                keyword: socialKeyword.trim(),
+                maxItems: clampedSocialMax,
+                headless: socialHeadless,
+              }
+            : {
+                source: 'reddit' as const,
+                subreddits: redditSubreddits.trim() || undefined,
+                keywords: redditKeywords.trim() || undefined,
+                sort: redditSort,
+                timeFilter: redditTime,
+                maxItems,
+              };
 
       const res = await runScrapeJob(payload);
       setScrapeFeedback({
@@ -308,10 +359,7 @@ export function ScrapeConsoleTab({
             <div className="grid grid-cols-2 gap-2 rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-1.5">
               <button
                 type="button"
-                onClick={() => {
-                  setSource('playstore');
-                  setScrapeFeedback(null);
-                }}
+                onClick={() => handleSelectSource('playstore')}
                 aria-pressed={source === 'playstore'}
                 className={`rounded-lg border-2 px-3 py-2 text-xs font-bold transition-all ${
                   source === 'playstore'
@@ -323,10 +371,7 @@ export function ScrapeConsoleTab({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setSource('reddit');
-                  setScrapeFeedback(null);
-                }}
+                onClick={() => handleSelectSource('reddit')}
                 aria-pressed={source === 'reddit'}
                 className={`rounded-lg border-2 px-3 py-2 text-xs font-bold transition-all ${
                   source === 'reddit'
@@ -335,6 +380,30 @@ export function ScrapeConsoleTab({
                 }`}
               >
                 Reddit (.json)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectSource('threads')}
+                aria-pressed={source === 'threads'}
+                className={`rounded-lg border-2 px-3 py-2 text-xs font-bold transition-all ${
+                  source === 'threads'
+                    ? 'border-[#0B0B0F] bg-[#B49BF7] text-[#141418] shadow-[3px_3px_0px_0px_#0B0B0F]'
+                    : 'border-transparent text-[#A6A4B0] hover:bg-[#262630] hover:text-[#F2EFE9]'
+                }`}
+              >
+                Threads
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectSource('x')}
+                aria-pressed={source === 'x'}
+                className={`rounded-lg border-2 px-3 py-2 text-xs font-bold transition-all ${
+                  source === 'x'
+                    ? 'border-[#0B0B0F] bg-[#F2B5C4] text-[#141418] shadow-[3px_3px_0px_0px_#0B0B0F]'
+                    : 'border-transparent text-[#A6A4B0] hover:bg-[#262630] hover:text-[#F2EFE9]'
+                }`}
+              >
+                X (Twitter)
               </button>
             </div>
 
@@ -486,7 +555,7 @@ export function ScrapeConsoleTab({
                   </div>
                 </div>
               </div>
-            ) : (
+            ) : source === 'reddit' ? (
               <div className="space-y-3.5">
                 <div>
                   <label
@@ -561,24 +630,174 @@ export function ScrapeConsoleTab({
                   </label>
                 </div>
               </div>
-            )}
+            ) : null}
+
+            {isSocialSource ? (
+              <div className="space-y-3.5">
+                {/* Session Status Indicators for Threads & X */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  {(
+                    [
+                      { id: 'threads' as const, label: 'Sesi Threads', info: threadsProfile },
+                      { id: 'x' as const, label: 'Sesi X', info: xProfile },
+                    ] as const
+                  ).map((item) => {
+                    const ready = Boolean(item.info?.initialized);
+                    const exists = Boolean(item.info?.exists);
+                    const isSelected = source === item.id;
+
+                    return (
+                      <div
+                        key={item.id}
+                        data-testid={`social-status-${item.id}`}
+                        className={`rounded-xl border-2 bg-[#15151A] p-2.5 ${
+                          isSelected
+                            ? item.id === 'threads'
+                              ? 'border-[#B49BF7]'
+                              : 'border-[#F2B5C4]'
+                            : 'border-[#0B0B0F]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-[#A6A4B0]">
+                            {item.label}
+                          </span>
+                        </div>
+                        <div className="mt-1.5">
+                          {ready ? (
+                            <NeoBadge
+                              variant="mint"
+                              size="xs"
+                              elevated={false}
+                              icon={<CheckCircle2 className="h-3 w-3" strokeWidth={2.5} />}
+                            >
+                              Profil Siap
+                            </NeoBadge>
+                          ) : (
+                            <NeoBadge
+                              variant="yellow"
+                              size="xs"
+                              elevated={false}
+                              icon={<ShieldAlert className="h-3 w-3" strokeWidth={2.5} />}
+                            >
+                              {exists ? 'Profil Kosong' : 'Belum Login'}
+                            </NeoBadge>
+                          )}
+                        </div>
+                        <p className="mt-1 truncate font-mono text-[10px] text-[#A6A4B0]">
+                          browser-profile/{item.id}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* CLI Login Helper for Active Social Platform */}
+                {!activeSocialProfile?.initialized ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2.5 text-xs">
+                    <span className="text-[#A6A4B0]">
+                      Login akun cadangan via CLI:{' '}
+                      <code className="font-mono font-bold text-[#F4D35E]">
+                        npm run login:social -- --platform={source}
+                      </code>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopySocialLoginCommand(source)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#0B0B0F] bg-[#262630] px-2 py-1 text-[11px] font-bold text-[#F2EFE9] hover:text-[#F4D35E]"
+                    >
+                      {copiedSocialCmd === source ? (
+                        <>
+                          <Check className="h-3 w-3 text-[#5ED3C6]" aria-hidden="true" />
+                          <span>Disalin</span>
+                        </>
+                      ) : (
+                        <>
+                          <ClipboardCopy className="h-3 w-3" aria-hidden="true" />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                ) : null}
+
+                {/* Keyword Input */}
+                <div>
+                  <label
+                    htmlFor="social-keyword"
+                    className="mb-1.5 block text-xs font-bold text-[#F2EFE9]"
+                  >
+                    Keyword Keluhan ({source === 'threads' ? 'Threads' : 'X'})
+                  </label>
+                  <input
+                    id="social-keyword"
+                    type="text"
+                    value={socialKeyword}
+                    onChange={(e) => setSocialKeyword(e.target.value)}
+                    placeholder="Contoh: aplikasi kasir ribet, susah catat stok, butuh aplikasi..."
+                    className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3.5 py-2.5 text-sm text-[#F2EFE9] placeholder-[#A6A4B0] outline-none focus:border-[#F4D35E]"
+                  />
+                </div>
+
+                {/* Headless Toggle */}
+                <div className="rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2.5">
+                  <NeoToggle
+                    checked={socialHeadless}
+                    onChange={setSocialHeadless}
+                    label="Headless Playwright"
+                    description={socialHeadless ? 'Background' : 'Tampilkan browser'}
+                    accent={source === 'threads' ? 'lavender' : 'mint'}
+                  />
+                </div>
+
+                {/* Safety Cap Warning (Max 50 items) */}
+                <div
+                  data-testid="social-safety-warning"
+                  className="flex items-start gap-2.5 rounded-xl border-2 border-[#F4D35E] bg-[#15151A] p-3 text-xs"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-[#F4D35E]"
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-bold text-[#F4D35E]">
+                        Peringatan Batas Aman Anti-Ban
+                      </span>
+                      <NeoBadge variant="yellow" size="xs" elevated={false}>
+                        Maks {socialCap} item/run
+                      </NeoBadge>
+                    </div>
+                    <p className="leading-relaxed text-[#A6A4B0]">
+                      Scraper {source === 'threads' ? 'Threads' : 'X'} dibatasi keras maksimal{' '}
+                      <span className="font-mono font-bold text-[#F2EFE9]">{socialCap} item</span>{' '}
+                      per eksekusi dengan scroll perlahan (jeda acak 2–5 detik). Gunakan akun
+                      cadangan saat login dan hindari menjalankan terlalu sering.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             {/* Shared Max Items + Submit */}
             <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:items-end">
-              <div className="w-full sm:w-32">
+              <div className="w-full sm:w-36">
                 <label
                   htmlFor="scrape-max-items"
                   className="mb-1 block text-xs font-bold text-[#A6A4B0]"
                 >
-                  Max Items
+                  {isSocialSource ? `Max Items (≤ ${socialCap})` : 'Max Items'}
                 </label>
                 <input
                   id="scrape-max-items"
                   type="number"
                   min={1}
-                  max={500}
+                  max={isSocialSource ? socialCap : 500}
                   value={maxItems}
-                  onChange={(e) => setMaxItems(Math.max(1, Math.min(500, Number(e.target.value) || 50)))}
+                  onChange={(e) => {
+                    const upper = isSocialSource ? socialCap : 500;
+                    setMaxItems(Math.max(1, Math.min(upper, Number(e.target.value) || (isSocialSource ? 30 : 50))));
+                  }}
                   className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2.5 font-mono text-sm font-bold text-[#F2EFE9] outline-none focus:border-[#5ED3C6]"
                 />
               </div>

@@ -10,7 +10,9 @@ import {
 import {
   fetchPosts,
   formatShortDate,
+  formatSourceLabel,
   getSafeExternalUrl,
+  getSourceBadgeVariant,
   type RawPostItem,
 } from '../lib/api';
 import { NeoBadge, NeoButton, NeoCard } from './ui';
@@ -131,6 +133,8 @@ export function RawPostsTab({ refreshSignal }: RawPostsTabProps) {
               { id: 'all', label: 'Semua' },
               { id: 'playstore', label: 'Play Store' },
               { id: 'reddit', label: 'Reddit' },
+              { id: 'threads', label: 'Threads' },
+              { id: 'x', label: 'X' },
             ].map((item) => {
               const active = sourceFilter === item.id;
               return (
@@ -264,11 +268,11 @@ export function RawPostsTab({ refreshSignal }: RawPostsTabProps) {
                         </td>
                         <td className="border-b border-[#0B0B0F] px-4 py-3.5 align-top">
                           <NeoBadge
-                            variant={isPlayStore ? 'mint' : 'coral'}
+                            variant={getSourceBadgeVariant(post.source)}
                             size="xs"
                             elevated={false}
                           >
-                            {isPlayStore ? 'Play Store' : post.source}
+                            {formatSourceLabel(post.source)}
                           </NeoBadge>
                         </td>
                         <td className="max-w-md border-b border-[#0B0B0F] px-4 py-3.5 align-top">

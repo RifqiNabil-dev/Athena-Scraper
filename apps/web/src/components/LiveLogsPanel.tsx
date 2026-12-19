@@ -20,6 +20,8 @@ function getSourceColorClass(source: string): string {
   if (s.includes('gemini')) return 'text-[#B49BF7]';
   if (s.includes('playstore')) return 'text-[#5ED3C6]';
   if (s.includes('reddit')) return 'text-[#F07178]';
+  if (s.includes('threads')) return 'text-[#B49BF7]';
+  if (s === 'x' || s.includes('social-x')) return 'text-[#F2B5C4]';
   return 'text-[#F4D35E]';
 }
 

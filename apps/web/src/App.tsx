@@ -12,9 +12,11 @@ import {
   fetchAnalyzeStatus,
   fetchHealth,
   fetchIdeas,
+  fetchSocialStatus,
   type AnalyzeStatusPayload,
   type AppIdeaItem,
   type HealthPayload,
+  type SocialStatusPayload,
 } from './lib/api';
 
 export default function App() {
@@ -22,6 +24,7 @@ export default function App() {
   const [connectionState, setConnectionState] = useState<BackendConnectionState>('checking');
   const [health, setHealth] = useState<HealthPayload | null>(null);
   const [analyzeStatus, setAnalyzeStatus] = useState<AnalyzeStatusPayload | null>(null);
+  const [socialStatus, setSocialStatus] = useState<SocialStatusPayload | null>(null);
   const [ideas, setIdeas] = useState<AppIdeaItem[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -36,14 +39,16 @@ export default function App() {
     }
 
     try {
-      const [healthRes, statusRes, ideasRes] = await Promise.all([
+      const [healthRes, statusRes, socialRes, ideasRes] = await Promise.all([
         fetchHealth(),
         fetchAnalyzeStatus(),
+        fetchSocialStatus(),
         fetchIdeas({ limit: 200 }),
       ]);
 
       setHealth(healthRes);
       setAnalyzeStatus(statusRes);
+      setSocialStatus(socialRes);
       setIdeas(ideasRes.data);
       setCategories(ideasRes.categories);
       setConnectionState('connected');
@@ -105,6 +110,7 @@ export default function App() {
             <div role="tabpanel" aria-labelledby="neo-tab-console">
               <ScrapeConsoleTab
                 analyzeStatus={analyzeStatus}
+                socialStatus={socialStatus}
                 logs={logs}
                 sseState={sseState}
                 onClearLogs={clearLogs}

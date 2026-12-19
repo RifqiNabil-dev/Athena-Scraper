@@ -6,6 +6,10 @@ import {
   type PlayStoreScrapeOptions,
 } from '../scrapers/playstore.js';
 import {
+  scrapeSocial,
+  type SocialScrapeOptions,
+} from '../scrapers/playwrightSocial.js';
+import {
   buildRedditSearchQuery,
   parseSubreddits,
   scrapeReddit,
@@ -26,7 +30,17 @@ export interface RedditJobInput extends Omit<RedditScrapeOptions, 'onLog'> {
   source: 'reddit';
 }
 
-export type RunJobInput = PlayStoreJobInput | RedditJobInput;
+export interface ThreadsJobInput extends Omit<SocialScrapeOptions, 'platform' | 'onLog'> {
+  source: 'threads';
+}
+
+export interface XJobInput extends Omit<SocialScrapeOptions, 'platform' | 'onLog'> {
+  source: 'x';
+}
+
+export type SocialJobInput = ThreadsJobInput | XJobInput;
+
+export type RunJobInput = PlayStoreJobInput | RedditJobInput | SocialJobInput;
 
 export interface JobLogEntry {
   id: number;
@@ -124,6 +138,10 @@ function formatQueryOrTarget(input: RunJobInput): string {
   if (input.source === 'playstore') {
     const cleanTarget = input.target.trim();
     return input.mode === 'search' ? `search:${cleanTarget}` : cleanTarget;
+  }
+
+  if (input.source === 'threads' || input.source === 'x') {
+    return input.keyword.trim() || input.source;
   }
 
   const subs = parseSubreddits(input.subreddits);
@@ -237,6 +255,17 @@ async function runJobInBackground(
         ratings: input.ratings,
         maxItems: input.maxItems,
         maxApps: input.maxApps,
+        onLog,
+      });
+    } else if (input.source === 'threads' || input.source === 'x') {
+      items = await scrapeSocial({
+        platform: input.source,
+        keyword: input.keyword,
+        maxItems: input.maxItems,
+        headless: input.headless,
+        minScrollDelayMs: input.minScrollDelayMs,
+        maxScrollDelayMs: input.maxScrollDelayMs,
+        maxScrollRounds: input.maxScrollRounds,
         onLog,
       });
     } else {

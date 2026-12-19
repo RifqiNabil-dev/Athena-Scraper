@@ -14,6 +14,28 @@ export interface HealthPayload {
   };
 }
 
+export type SocialPlatform = 'threads' | 'x';
+
+export interface SocialProfileInfo {
+  platform: SocialPlatform;
+  exists: boolean;
+  initialized: boolean;
+  path: string;
+  loginCommand: string;
+}
+
+export interface SocialStatusPayload {
+  maxItemsCap: number;
+  profiles: Record<SocialPlatform, SocialProfileInfo>;
+  threads: SocialProfileInfo;
+  x: SocialProfileInfo;
+  browserLock: {
+    locked: boolean;
+    activeHolder: string | null;
+    queueLength: number;
+  };
+}
+
 export interface AnalyzeStatusPayload {
   pendingPosts: number;
   analyzedPosts: number;
@@ -107,7 +129,14 @@ export interface RedditRunInput {
   maxItems?: number;
 }
 
-export type RunJobPayload = PlayStoreRunInput | RedditRunInput;
+export interface SocialRunInput {
+  source: SocialPlatform;
+  keyword: string;
+  maxItems?: number;
+  headless?: boolean;
+}
+
+export type RunJobPayload = PlayStoreRunInput | RedditRunInput | SocialRunInput;
 
 export interface GeneratePromptResult {
   prompt: string;
@@ -252,6 +281,10 @@ export function fetchAnalyzeStatus(): Promise<AnalyzeStatusPayload> {
   return requestJson<AnalyzeStatusPayload>('/api/analyze/status');
 }
 
+export function fetchSocialStatus(): Promise<SocialStatusPayload> {
+  return requestJson<SocialStatusPayload>('/api/social/status');
+}
+
 export function fetchIdeas(params?: {
   limit?: number;
   status?: string;
@@ -361,6 +394,26 @@ export function getSafeExternalUrl(rawUrl: string | null | undefined): string | 
   } catch {
     return null;
   }
+}
+
+export function formatSourceLabel(source: string): string {
+  const normalized = source.trim().toLowerCase();
+  if (normalized === 'playstore') return 'Play Store';
+  if (normalized === 'reddit') return 'Reddit';
+  if (normalized === 'threads') return 'Threads';
+  if (normalized === 'x') return 'X';
+  return source;
+}
+
+export function getSourceBadgeVariant(
+  source: string
+): 'mint' | 'coral' | 'lavender' | 'pink' | 'slate' {
+  const normalized = source.trim().toLowerCase();
+  if (normalized === 'playstore') return 'mint';
+  if (normalized === 'reddit') return 'coral';
+  if (normalized === 'threads') return 'lavender';
+  if (normalized === 'x') return 'pink';
+  return 'slate';
 }
 
 export function formatIdeaStatusLabel(status: string): string {

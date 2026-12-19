@@ -1,0 +1,1138 @@
+import fs from 'node:fs';
+import { chromium, type BrowserContext, type Page, type Response } from 'playwright';
+import { env } from '../config/env.js';
+import { getBrowserProfilePath, resolveBrowserProfilePath } from '../config/paths.js';
+import { withBrowserLock } from '../services/browserLock.js';
+import type { NormalizedRawPost, ScrapeLogger } from './types.js';
+
+export type SocialPlatform = 'threads' | 'x';
+
+export const SOCIAL_MAX_ITEMS_CAP = 50;
+export const DEFAULT_SOCIAL_MAX_ITEMS = 30;
+export const SOCIAL_MIN_SCROLL_DELAY_MS = 2_000;
+export const SOCIAL_MAX_SCROLL_DELAY_MS = 5_000;
+
+export interface SocialProfileStatus {
+  platform: SocialPlatform;
+  exists: boolean;
+  initialized: boolean;
+  path: string;
+  loginCommand: string;
+}
+
+export interface SocialScrapeOptions {
+  platform: SocialPlatform;
+  keyword: string;
+  maxItems?: number;
+  headless?: boolean;
+  minScrollDelayMs?: number;
+  maxScrollDelayMs?: number;
+  maxScrollRounds?: number;
+  onLog?: ScrapeLogger;
+}
+
+export interface OpenSocialLoginOptions {
+  platform: SocialPlatform;
+  loginUrl?: string;
+  autoCloseMs?: number;
+}
+
+export function getSocialPlatformLabel(platform: SocialPlatform): string {
+  return platform === 'threads' ? 'Threads' : 'X';
+}
+
+export function getSocialLoginCommand(platform: SocialPlatform): string {
+  return `npm run login:social -- --platform=${platform}`;
+}
+
+export function buildSocialLoginRequiredMessage(platform: SocialPlatform): string {
+  const label = getSocialPlatformLabel(platform);
+  return `Sesi ${label} belum login. Jalankan \`${getSocialLoginCommand(platform)}\` terlebih dahulu.`;
+}
+
+export class SocialNotLoggedInError extends Error {
+  public readonly platform: SocialPlatform;
+
+  constructor(platform: SocialPlatform, message?: string) {
+    super(message ?? buildSocialLoginRequiredMessage(platform));
+    this.name = 'SocialNotLoggedInError';
+    this.platform = platform;
+  }
+}
+
+export function clampSocialMaxItems(maxItems?: number): number {
+  if (maxItems === undefined || !Number.isFinite(maxItems)) {
+    return DEFAULT_SOCIAL_MAX_ITEMS;
+  }
+  const intVal = Math.trunc(maxItems);
+  return Math.max(1, Math.min(SOCIAL_MAX_ITEMS_CAP, intVal));
+}
+
+export function getSocialProfileStatus(platform: SocialPlatform): SocialProfileStatus {
+  const profilePath = resolveBrowserProfilePath(platform);
+  const exists = fs.existsSync(profilePath);
+  let initialized = false;
+
+  if (exists) {
+    try {
+      initialized = fs.readdirSync(profilePath).length > 0;
+    } catch {
+      initialized = false;
+    }
+  }
+
+  return {
+    platform,
+    exists,
+    initialized,
+    path: profilePath,
+    loginCommand: getSocialLoginCommand(platform),
+  };
+}
+
+export function getAllSocialProfilesStatus(): Record<SocialPlatform, SocialProfileStatus> {
+  return {
+    threads: getSocialProfileStatus('threads'),
+    x: getSocialProfileStatus('x'),
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function randomIntInclusive(min: number, max: number): number {
+  const safeMin = Math.max(0, Math.trunc(min));
+  const safeMax = Math.max(safeMin, Math.trunc(max));
+  return Math.floor(Math.random() * (safeMax - safeMin + 1)) + safeMin;
+}
+
+function buildChromiumArgs(): string[] {
+  const args = [
+    '--disable-blink-features=AutomationControlled',
+    '--no-default-browser-check',
+    '--no-first-run',
+    '--disable-dev-shm-usage',
+  ];
+
+  if (process.env.PLAYWRIGHT_NO_SANDBOX === 'true') {
+    args.push('--no-sandbox', '--disable-setuid-sandbox');
+  }
+
+  return args;
+}
+
+async function launchSocialContext(
+  platform: SocialPlatform,
+  headless: boolean
+): Promise<{ context: BrowserContext; profileDir: string }> {
+  const profileDir = getBrowserProfilePath(platform);
+  const context = await chromium.launchPersistentContext(profileDir, {
+    headless,
+    viewport: { width: 1280, height: 850 },
+    args: buildChromiumArgs(),
+    ignoreDefaultArgs: ['--enable-automation'],
+  });
+  return { context, profileDir };
+}
+
+function getPlatformBaseUrl(platform: SocialPlatform): string {
+  if (platform === 'threads') {
+    return (process.env.THREADS_BASE_URL || 'https://www.threads.net').replace(/\/+$/, '');
+  }
+  return (process.env.X_BASE_URL || 'https://x.com').replace(/\/+$/, '');
+}
+
+function getPlatformLoginUrl(platform: SocialPlatform, overrideUrl?: string): string {
+  if (overrideUrl && overrideUrl.trim()) {
+    return overrideUrl.trim();
+  }
+  if (platform === 'threads') {
+    return process.env.THREADS_LOGIN_URL || `${getPlatformBaseUrl('threads')}/login`;
+  }
+  return process.env.X_LOGIN_URL || `${getPlatformBaseUrl('x')}/i/flow/login`;
+}
+
+function getPlatformSearchUrl(platform: SocialPlatform, keyword: string): string {
+  const encoded = encodeURIComponent(keyword);
+  const base = getPlatformBaseUrl(platform);
+  if (platform === 'threads') {
+    return `${base}/search?q=${encoded}&serp_type=default&filter=recent`;
+  }
+  return `${base}/search?q=${encoded}&src=typed_query&f=live`;
+}
+
+function normalizeDate(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const ms = value > 1e12 ? value : value * 1000;
+    const dt = new Date(ms);
+    return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const dt = new Date(value.trim());
+    return Number.isNaN(dt.getTime()) ? null : dt.toISOString();
+  }
+  return null;
+}
+
+function cleanPostText(raw: string): string {
+  return raw
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, 10_000);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function safeJsonParse(rawText: string): unknown | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const cleaned = trimmed.replace(/^for\s*\(;;\);\s*/i, '');
+  if (!cleaned.startsWith('{') && !cleaned.startsWith('[')) {
+    return null;
+  }
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+}
+
+export function extractXPostsFromJson(payload: unknown): NormalizedRawPost[] {
+  const results: NormalizedRawPost[] = [];
+  const seen = new Set<string>();
+  const visited = new Set<object>();
+
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(item);
+      }
+      return;
+    }
+
+    const obj = node as Record<string, unknown>;
+
+    // Skip promoted ad timeline items
+    if ('promotedMetadata' in obj && obj.promotedMetadata) {
+      return;
+    }
+
+    const legacy = isRecord(obj.legacy) ? obj.legacy : null;
+    const isTweetLike =
+      obj.__typename === 'Tweet' ||
+      (typeof obj.rest_id === 'string' && legacy !== null) ||
+      (typeof obj.id_str === 'string' && typeof obj.full_text === 'string');
+
+    if (isTweetLike) {
+      // Skip pure retweets
+      const isRetweet = Boolean(legacy?.retweeted_status_result);
+      const noteTweet = isRecord(obj.note_tweet) ? obj.note_tweet : null;
+      const noteResults = noteTweet && isRecord(noteTweet.note_tweet_results)
+        ? noteTweet.note_tweet_results
+        : null;
+      const noteResult = noteResults && isRecord(noteResults.result) ? noteResults.result : null;
+
+      const rawText =
+        (typeof noteResult?.text === 'string' ? noteResult.text : null) ??
+        (typeof legacy?.full_text === 'string' ? legacy.full_text : null) ??
+        (typeof obj.full_text === 'string' ? obj.full_text : null) ??
+        (typeof obj.text === 'string' ? obj.text : null) ??
+        '';
+
+      const cleanedText = cleanPostText(rawText);
+      const externalId = String(
+        obj.rest_id ?? legacy?.id_str ?? obj.id_str ?? obj.id ?? ''
+      ).trim();
+
+      if (
+        !isRetweet &&
+        externalId &&
+        cleanedText &&
+        !cleanedText.startsWith('RT @') &&
+        !seen.has(externalId)
+      ) {
+        const core = isRecord(obj.core) ? obj.core : null;
+        const userResults = core && isRecord(core.user_results) ? core.user_results : null;
+        const userResult = userResults && isRecord(userResults.result) ? userResults.result : null;
+        const userLegacy = userResult && isRecord(userResult.legacy) ? userResult.legacy : null;
+        const userCore = userResult && isRecord(userResult.core) ? userResult.core : null;
+        const directUser = isRecord(obj.user) ? obj.user : null;
+        const directAuthor = isRecord(obj.author) ? obj.author : null;
+
+        const screenName = String(
+          userLegacy?.screen_name ??
+            userCore?.screen_name ??
+            directUser?.screen_name ??
+            directAuthor?.username ??
+            ''
+        )
+          .trim()
+          .replace(/^@/, '');
+
+        const url =
+          typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url)
+            ? obj.url.trim()
+            : screenName
+              ? `https://x.com/${encodeURIComponent(screenName)}/status/${encodeURIComponent(externalId)}`
+              : `https://x.com/i/web/status/${encodeURIComponent(externalId)}`;
+
+        const rawScore = legacy?.favorite_count ?? obj.favorite_count ?? obj.like_count;
+        const score =
+          typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : null;
+
+        const postedAt = normalizeDate(legacy?.created_at ?? obj.created_at);
+
+        seen.add(externalId);
+        results.push({
+          external_id: externalId,
+          url,
+          content: cleanedText,
+          rating_or_score: score,
+          posted_at: postedAt,
+        });
+      }
+    }
+
+    for (const value of Object.values(obj)) {
+      if (value && typeof value === 'object') {
+        walk(value);
+      }
+    }
+  };
+
+  walk(payload);
+  return results;
+}
+
+export function extractThreadsPostsFromJson(payload: unknown): NormalizedRawPost[] {
+  const results: NormalizedRawPost[] = [];
+  const seen = new Set<string>();
+  const visited = new Set<object>();
+
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        walk(item);
+      }
+      return;
+    }
+
+    const obj = node as Record<string, unknown>;
+    const code = typeof obj.code === 'string' ? obj.code.trim() : '';
+    const pkRaw =
+      typeof obj.pk === 'string' || typeof obj.pk === 'number'
+        ? String(obj.pk).trim()
+        : typeof obj.id === 'string' || typeof obj.id === 'number'
+          ? String(obj.id).trim()
+          : '';
+
+    const caption = isRecord(obj.caption) ? obj.caption : null;
+    const textPostAppInfo = isRecord(obj.text_post_app_info) ? obj.text_post_app_info : null;
+    const textFragments =
+      textPostAppInfo && isRecord(textPostAppInfo.text_fragments)
+        ? textPostAppInfo.text_fragments
+        : null;
+    const fragmentsList = Array.isArray(textFragments?.fragments)
+      ? textFragments.fragments
+      : null;
+
+    let fragmentText = '';
+    if (fragmentsList) {
+      fragmentText = fragmentsList
+        .map((frag) => (isRecord(frag) && typeof frag.plaintext === 'string' ? frag.plaintext : ''))
+        .join('');
+    }
+
+    const rawText =
+      (typeof caption?.text === 'string' ? caption.text : null) ??
+      (fragmentText || null) ??
+      (typeof obj.text === 'string' && (code || pkRaw) ? obj.text : null) ??
+      '';
+
+    const cleanedText = cleanPostText(rawText);
+    const normalizedPk = pkRaw ? pkRaw.split('_')[0] : '';
+    const externalId = code || normalizedPk;
+
+    if (externalId && cleanedText && !seen.has(externalId)) {
+      const userObj = isRecord(obj.user)
+        ? obj.user
+        : isRecord(obj.author)
+          ? obj.author
+          : null;
+      const username = String(userObj?.username ?? '').trim().replace(/^@/, '');
+
+      const url =
+        typeof obj.url === 'string' && /^https?:\/\//i.test(obj.url)
+          ? obj.url.trim()
+          : code && username
+            ? `https://www.threads.net/@${encodeURIComponent(username)}/post/${encodeURIComponent(code)}`
+            : code
+              ? `https://www.threads.net/t/${encodeURIComponent(code)}`
+              : `https://www.threads.net/t/${encodeURIComponent(externalId)}`;
+
+      const rawScore = obj.like_count ?? obj.likes;
+      const score =
+        typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : null;
+
+      const postedAt = normalizeDate(obj.taken_at ?? obj.created_at);
+
+      seen.add(externalId);
+      results.push({
+        external_id: externalId,
+        url,
+        content: cleanedText,
+        rating_or_score: score,
+        posted_at: postedAt,
+      });
+    }
+
+    for (const value of Object.values(obj)) {
+      if (value && typeof value === 'object') {
+        walk(value);
+      }
+    }
+  };
+
+  walk(payload);
+  return results;
+}
+
+function shouldInspectNetworkResponse(platform: SocialPlatform, response: Response): boolean {
+  const status = response.status();
+  if (status < 200 || status >= 300) return false;
+
+  const url = response.url();
+  const contentType = (response.headers()['content-type'] || '').toLowerCase();
+  const isJsonLike =
+    contentType.includes('application/json') ||
+    contentType.includes('text/javascript') ||
+    contentType.includes('application/x-javascript');
+
+  if (platform === 'x') {
+    return (
+      isJsonLike &&
+      (/\/i\/api\/graphql\//i.test(url) ||
+        /SearchTimeline/i.test(url) ||
+        /\/i\/api\/2\/search\//i.test(url) ||
+        /\/api\/(graphql|search)/i.test(url))
+    );
+  }
+
+  return (
+    isJsonLike &&
+    (/\/api\/graphql/i.test(url) ||
+      /\/graphql\/query/i.test(url) ||
+      /\/api\/v1\//i.test(url) ||
+      /\/api\/search/i.test(url))
+  );
+}
+
+async function detectAuthState(
+  context: BrowserContext,
+  page: Page,
+  platform: SocialPlatform
+): Promise<'authenticated' | 'unauthenticated' | 'loading'> {
+  const currentUrl = page.url();
+  if (
+    /\/i\/flow\/login|\/login(?:[/?#]|$)|\/account\/access|accounts\/login/i.test(
+      currentUrl
+    )
+  ) {
+    return 'unauthenticated';
+  }
+
+  let hostname = '';
+  try {
+    hostname = new URL(currentUrl).hostname.toLowerCase();
+  } catch {
+    hostname = '';
+  }
+
+  const isRealXHost = /(^|\.)(x\.com|twitter\.com)$/.test(hostname);
+  const isRealThreadsHost = /(^|\.)(threads\.net|threads\.com)$/.test(hostname);
+
+  let hasPlatformAuthCookie = false;
+  if (isRealXHost || isRealThreadsHost) {
+    try {
+      const cookies = await context.cookies();
+      if (isRealXHost) {
+        hasPlatformAuthCookie = cookies.some(
+          (c) => (c.name === 'auth_token' || c.name === 'twid') && Boolean(c.value)
+        );
+      } else if (isRealThreadsHost) {
+        hasPlatformAuthCookie = cookies.some(
+          (c) => (c.name === 'sessionid' || c.name === 'ds_user_id') && Boolean(c.value)
+        );
+      }
+    } catch {
+      hasPlatformAuthCookie = false;
+    }
+  }
+
+  try {
+    const domState = await page.evaluate((plat) => {
+      const isVisible = (el: Element | null): boolean => {
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        return (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          style.visibility !== 'hidden' &&
+          style.display !== 'none'
+        );
+      };
+
+      const anyVisible = (selectors: string[]): boolean => {
+        for (const sel of selectors) {
+          const nodes = document.querySelectorAll(sel);
+          for (const node of Array.from(nodes)) {
+            if (isVisible(node)) return true;
+          }
+        }
+        return false;
+      };
+
+      const hasExplicitAuthAttr = Boolean(
+        document.querySelector('[data-social-authenticated="true"]')
+      );
+      const hasExplicitLoginWall = anyVisible([
+        '[data-social-login-wall="true"]',
+        'form[action*="login"]',
+      ]);
+
+      if (plat === 'x') {
+        const hasLoginUi =
+          hasExplicitLoginWall ||
+          anyVisible([
+            '[data-testid="loginButton"]',
+            'input[name="text"][autocomplete="username"]',
+            'a[href="/login"]',
+            'a[href="/i/flow/login"]',
+          ]);
+        const hasAuthUi =
+          hasExplicitAuthAttr ||
+          anyVisible([
+            '[data-testid="SideNav_AccountSwitcher_Button"]',
+            '[data-testid="AppTabBar_Profile_Link"]',
+            '[data-testid="SideNav_NewTweet_Button"]',
+          ]);
+        const hasContent =
+          document.querySelectorAll('article[data-testid="tweet"], article[role="article"]')
+            .length > 0 || anyVisible(['[data-testid="emptyState"]']);
+
+        return { hasLoginUi, hasAuthUi, hasContent };
+      }
+
+      // Threads
+      const hasLoginUi =
+        hasExplicitLoginWall ||
+        anyVisible([
+          'a[href*="/login"]',
+          'button[data-testid="login-button"]',
+          'input[name="username"]',
+        ]);
+      const hasAuthUi =
+        hasExplicitAuthAttr ||
+        anyVisible([
+          'svg[aria-label="Create"]',
+          'svg[aria-label="Buat"]',
+          'a[href*="/activity"]',
+          '[data-testid="threads-authenticated"]',
+        ]);
+      const hasContent =
+        document.querySelectorAll('a[href*="/post/"], a[href*="/t/"]').length > 0 ||
+        anyVisible(['[data-testid="search-results"]', 'main']);
+
+      return { hasLoginUi, hasAuthUi, hasContent };
+    }, platform);
+
+    if (domState.hasLoginUi && !domState.hasAuthUi && !hasPlatformAuthCookie) {
+      return 'unauthenticated';
+    }
+
+    if (isRealThreadsHost && !hasPlatformAuthCookie && domState.hasLoginUi) {
+      return 'unauthenticated';
+    }
+
+    if (domState.hasAuthUi || hasPlatformAuthCookie || domState.hasContent) {
+      return 'authenticated';
+    }
+
+    return 'loading';
+  } catch {
+    return 'loading';
+  }
+}
+
+async function waitForSocialSearchReady(
+  context: BrowserContext,
+  page: Page,
+  platform: SocialPlatform,
+  maxWaitMs = 15_000
+): Promise<void> {
+  const deadline = Date.now() + maxWaitMs;
+  let lastState: 'authenticated' | 'unauthenticated' | 'loading' = 'loading';
+
+  while (Date.now() < deadline) {
+    lastState = await detectAuthState(context, page, platform);
+    if (lastState === 'unauthenticated') {
+      throw new SocialNotLoggedInError(platform);
+    }
+    if (lastState === 'authenticated') {
+      // Brief grace period for initial XHR / client-side redirect check
+      await sleep(700);
+      const recheck = await detectAuthState(context, page, platform);
+      if (recheck === 'unauthenticated') {
+        throw new SocialNotLoggedInError(platform);
+      }
+      return;
+    }
+    await sleep(400);
+  }
+
+  const finalState = await detectAuthState(context, page, platform);
+  if (finalState === 'unauthenticated') {
+    throw new SocialNotLoggedInError(platform);
+  }
+}
+
+async function extractThreadsSsrJsonFromPage(page: Page): Promise<NormalizedRawPost[]> {
+  try {
+    const scripts = await page.evaluate(() => {
+      return Array.from(document.querySelectorAll('script[type="application/json"]'))
+        .map((el) => el.textContent || '')
+        .filter((txt) => txt.length > 50 && (txt.includes('"caption"') || txt.includes('"text_post_app_info"')));
+    });
+
+    const posts: NormalizedRawPost[] = [];
+    for (const raw of scripts) {
+      const parsed = safeJsonParse(raw);
+      if (parsed) {
+        posts.push(...extractThreadsPostsFromJson(parsed));
+      }
+    }
+    return posts;
+  } catch {
+    return [];
+  }
+}
+
+async function extractSocialPostsFromDom(
+  page: Page,
+  platform: SocialPlatform
+): Promise<NormalizedRawPost[]> {
+  if (platform === 'x') {
+    return page.evaluate(() => {
+      const items: Array<{
+        external_id: string;
+        url: string;
+        content: string;
+        rating_or_score: number | null;
+        posted_at: string | null;
+      }> = [];
+      const seen = new Set<string>();
+      const origin = window.location.origin;
+
+      const articles = Array.from(
+        document.querySelectorAll('article[data-testid="tweet"], article[role="article"]')
+      );
+
+      for (const article of articles) {
+        if (article.querySelector('[data-testid="placementTracking"]')) {
+          continue;
+        }
+
+        const links = Array.from(article.querySelectorAll('a[href*="/status/"]'));
+        let match: RegExpMatchArray | null = null;
+        let matchedHref = '';
+        for (const link of links) {
+          const href = link.getAttribute('href') || '';
+          const m = href.match(/\/([^/?#]+)\/status\/([0-9A-Za-z_-]+)/);
+          if (m) {
+            match = m;
+            matchedHref = href;
+            if (link.querySelector('time')) break;
+          }
+        }
+
+        if (!match) continue;
+        const username = match[1];
+        const externalId = match[2];
+        if (!externalId || seen.has(externalId)) continue;
+
+        const textEl =
+          (article.querySelector('[data-testid="tweetText"]') as HTMLElement | null) ??
+          (article.querySelector('div[lang]') as HTMLElement | null);
+        const content = (textEl?.innerText || textEl?.textContent || '').trim();
+        if (!content || content.startsWith('RT @')) continue;
+
+        const timeEl = article.querySelector('time[datetime]');
+        const postedAt = timeEl?.getAttribute('datetime') || null;
+
+        let score: number | null = null;
+        const likeBtn = article.querySelector('[data-testid="like"]');
+        if (likeBtn) {
+          const aria = likeBtn.getAttribute('aria-label') || likeBtn.textContent || '';
+          const numMatch = aria.replace(/,/g, '').match(/\b(\d+)\b/);
+          if (numMatch) {
+            const parsed = Number(numMatch[1]);
+            if (Number.isFinite(parsed)) score = parsed;
+          }
+        }
+
+        const canonicalUrl = /x\.com|twitter\.com/i.test(origin)
+          ? `https://x.com/${username}/status/${externalId}`
+          : new URL(matchedHref, origin).toString();
+
+        seen.add(externalId);
+        items.push({
+          external_id: externalId,
+          url: canonicalUrl,
+          content: content.slice(0, 10_000),
+          rating_or_score: score,
+          posted_at: postedAt,
+        });
+      }
+
+      return items;
+    });
+  }
+
+  // Threads DOM fallback
+  return page.evaluate(() => {
+    const items: Array<{
+      external_id: string;
+      url: string;
+      content: string;
+      rating_or_score: number | null;
+      posted_at: string | null;
+    }> = [];
+    const seen = new Set<string>();
+    const origin = window.location.origin;
+
+    const anchors = Array.from(document.querySelectorAll('a[href*="/post/"], a[href*="/t/"]'));
+
+    for (const anchor of anchors) {
+      const href = anchor.getAttribute('href') || '';
+      const postMatch =
+        href.match(/\/@?([^/?#]+)\/post\/([A-Za-z0-9_-]+)/) ??
+        href.match(/\/t\/([A-Za-z0-9_-]+)/);
+      if (!postMatch) continue;
+
+      const username = postMatch.length === 3 ? postMatch[1] : '';
+      const code = postMatch.length === 3 ? postMatch[2] : postMatch[1];
+      if (!code || seen.has(code)) continue;
+
+      // Isolate this post's container without pulling in sibling posts
+      let container: HTMLElement | null = anchor.closest(
+        'article, [data-pressable-container="true"], [role="article"]'
+      ) as HTMLElement | null;
+
+      if (!container) {
+        let cur = anchor.parentElement;
+        for (let depth = 0; depth < 8 && cur; depth += 1) {
+          const otherCodes = new Set<string>();
+          for (const a of Array.from(cur.querySelectorAll('a[href*="/post/"], a[href*="/t/"]'))) {
+            const h = a.getAttribute('href') || '';
+            const m =
+              h.match(/\/@?([^/?#]+)\/post\/([A-Za-z0-9_-]+)/) ??
+              h.match(/\/t\/([A-Za-z0-9_-]+)/);
+            if (m) otherCodes.add(m.length === 3 ? m[2] : m[1]);
+          }
+          if (otherCodes.size > 1) break;
+          container = cur;
+          cur = cur.parentElement;
+        }
+      }
+
+      if (!container) continue;
+
+      let content = '';
+      const directTextEl = container.querySelector('[data-testid="post-text"]') as HTMLElement | null;
+      if (directTextEl) {
+        content = (directTextEl.innerText || directTextEl.textContent || '').trim();
+      } else {
+        const ignoreLabels = new Set(['like', 'reply', 'repost', 'share', 'suka', 'balas', 'bagikan']);
+        const textCandidates = Array.from(
+          container.querySelectorAll('div[dir="auto"], span[dir="auto"], p')
+        )
+          .filter((el) => !el.closest('button') && !el.closest('a[href*="/post/"]'))
+          .map((el) => ((el as HTMLElement).innerText || el.textContent || '').trim())
+          .filter((txt) => {
+            if (txt.length < 4) return false;
+            const lower = txt.toLowerCase();
+            if (ignoreLabels.has(lower)) return false;
+            if (username && lower === username.toLowerCase()) return false;
+            if (/^\d+[smhdw]$/.test(lower)) return false;
+            return true;
+          });
+
+        const uniqueLines: string[] = [];
+        for (const txt of textCandidates) {
+          if (!uniqueLines.some((existing) => existing.includes(txt))) {
+            uniqueLines.push(txt);
+          }
+        }
+        content = uniqueLines.join('\n').trim();
+      }
+
+      if (!content) continue;
+
+      const timeEl = container.querySelector('time[datetime]');
+      const postedAt = timeEl?.getAttribute('datetime') || null;
+
+      const canonicalUrl = /threads\.(net|com)/i.test(origin)
+        ? username
+          ? `https://www.threads.net/@${username}/post/${code}`
+          : `https://www.threads.net/t/${code}`
+        : new URL(href.split('?')[0], origin).toString();
+
+      seen.add(code);
+      items.push({
+        external_id: code,
+        url: canonicalUrl,
+        content: content.slice(0, 10_000),
+        rating_or_score: null,
+        posted_at: postedAt,
+      });
+    }
+
+    return items;
+  });
+}
+
+export async function openSocialLoginSession(
+  options: OpenSocialLoginOptions
+): Promise<void> {
+  const { platform } = options;
+  const label = getSocialPlatformLabel(platform);
+  const targetUrl = getPlatformLoginUrl(platform, options.loginUrl);
+  const envAutoClose = Number(process.env.LOGIN_SOCIAL_AUTO_CLOSE_MS);
+  const autoCloseMs =
+    options.autoCloseMs ??
+    (Number.isFinite(envAutoClose) && envAutoClose > 0 ? envAutoClose : undefined);
+
+  await withBrowserLock(`social-login-${platform}`, async () => {
+    const { context, profileDir } = await launchSocialContext(platform, false);
+    let closed = false;
+    let autoCloseTimer: NodeJS.Timeout | null = null;
+
+    const closeContextSafely = async () => {
+      if (closed) return;
+      closed = true;
+      if (autoCloseTimer) {
+        clearTimeout(autoCloseTimer);
+        autoCloseTimer = null;
+      }
+      try {
+        await context.close();
+      } catch {
+        // Context may already be closed by user
+      }
+    };
+
+    const onSignal = () => {
+      void closeContextSafely();
+    };
+
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+
+    try {
+      console.log(`[login:social][${platform}] Profil browser persisten: ${profileDir}`);
+      console.log(
+        `[login:social][${platform}] Membuka Chromium (non-headless) ke ${targetUrl}...`
+      );
+      console.log(
+        `[login:social][${platform}] Silakan login ke ${label} menggunakan AKUN CADANGAN sampai halaman feed/pencarian siap.`
+      );
+      console.log(
+        `[login:social][${platform}] Setelah login selesai, TUTUP jendela browser Chromium untuk menyimpan profil sesi.`
+      );
+
+      const page = context.pages()[0] ?? (await context.newPage());
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          closed = true;
+          if (autoCloseTimer) {
+            clearTimeout(autoCloseTimer);
+            autoCloseTimer = null;
+          }
+          resolve();
+        };
+
+        context.on('close', done);
+
+        const attachPageCloseWatcher = (trackedPage: Page) => {
+          trackedPage.on('close', () => {
+            setTimeout(() => {
+              if (!closed && context.pages().length === 0) {
+                void closeContextSafely().finally(done);
+              }
+            }, 250);
+          });
+        };
+
+        for (const existingPage of context.pages()) {
+          attachPageCloseWatcher(existingPage);
+        }
+        context.on('page', attachPageCloseWatcher);
+
+        if (autoCloseMs && autoCloseMs > 0) {
+          console.log(
+            `[login:social][${platform}] Auto-close aktif (${autoCloseMs}ms) untuk verifikasi otomatis.`
+          );
+          autoCloseTimer = setTimeout(() => {
+            void closeContextSafely().finally(done);
+          }, autoCloseMs);
+        }
+      });
+
+      console.log(
+        `[login:social][${platform}] Sesi profil ${label} tersimpan di: ${profileDir}`
+      );
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      await closeContextSafely();
+    }
+  });
+}
+
+export async function scrapeSocial(
+  options: SocialScrapeOptions
+): Promise<NormalizedRawPost[]> {
+  const { platform } = options;
+  const label = getSocialPlatformLabel(platform);
+  const log: ScrapeLogger = options.onLog ?? (() => {});
+  const cleanKeyword = (options.keyword ?? '').trim();
+
+  if (!cleanKeyword) {
+    throw new Error(`Keyword pencarian wajib diisi untuk scraper ${label}.`);
+  }
+
+  const requestedMax = options.maxItems;
+  const maxItems = clampSocialMaxItems(requestedMax);
+  const headless = options.headless ?? env.PLAYWRIGHT_HEADLESS;
+  const minScrollDelayMs = Math.max(
+    500,
+    Math.trunc(options.minScrollDelayMs ?? SOCIAL_MIN_SCROLL_DELAY_MS)
+  );
+  const maxScrollDelayMs = Math.max(
+    minScrollDelayMs,
+    Math.trunc(options.maxScrollDelayMs ?? SOCIAL_MAX_SCROLL_DELAY_MS)
+  );
+  const maxScrollRounds = Math.max(
+    1,
+    Math.min(20, Math.trunc(options.maxScrollRounds ?? Math.max(6, Math.ceil(maxItems / 4))))
+  );
+
+  if (requestedMax !== undefined && requestedMax > SOCIAL_MAX_ITEMS_CAP) {
+    log(
+      `[${platform}] Batas aman diterapkan: maxItems=${requestedMax} dibatasi menjadi hard-cap ${SOCIAL_MAX_ITEMS_CAP} item per run.`,
+      'warn'
+    );
+  }
+
+  return withBrowserLock(
+    `social-${platform}`,
+    async () => {
+      const profileStatus = getSocialProfileStatus(platform);
+      if (!profileStatus.initialized) {
+        const msg = buildSocialLoginRequiredMessage(platform);
+        log(`[${platform}] ${msg}`, 'error');
+        throw new SocialNotLoggedInError(platform, msg);
+      }
+
+      log(
+        `[${platform}] Memulai scrape ${label} (keyword="${cleanKeyword}", maxItems=${maxItems}, headless=${headless})...`,
+        'info'
+      );
+
+      let context: BrowserContext | null = null;
+      let page: Page | null = null;
+      let responseHandler: ((res: Response) => void) | null = null;
+
+      try {
+        const launched = await launchSocialContext(platform, headless);
+        context = launched.context;
+        page = context.pages()[0] ?? (await context.newPage());
+
+        const collected = new Map<string, NormalizedRawPost>();
+        const networkBuffer: NormalizedRawPost[] = [];
+        let networkExtractedCount = 0;
+        let domFallbackCount = 0;
+
+        responseHandler = (response: Response) => {
+          if (!shouldInspectNetworkResponse(platform, response)) return;
+          void (async () => {
+            try {
+              const rawBody = await response.text();
+              const parsed = safeJsonParse(rawBody);
+              if (!parsed) return;
+              const extracted =
+                platform === 'x'
+                  ? extractXPostsFromJson(parsed)
+                  : extractThreadsPostsFromJson(parsed);
+              if (extracted.length > 0) {
+                networkBuffer.push(...extracted);
+              }
+            } catch {
+              // Ignore body read errors when page navigates or context closes
+            }
+          })();
+        };
+
+        page.on('response', responseHandler);
+
+        const searchUrl = getPlatformSearchUrl(platform, cleanKeyword);
+        log(`[${platform}] Membuka halaman pencarian: ${searchUrl}`, 'info');
+        await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+
+        log(`[${platform}] Memeriksa status sesi login ${label}...`, 'info');
+        await waitForSocialSearchReady(context, page, platform, 15_000);
+        log(`[${platform}] Sesi login ${label} aktif. Memulai ekstraksi postingan...`, 'info');
+
+        if (platform === 'threads') {
+          const ssrPosts = await extractThreadsSsrJsonFromPage(page);
+          if (ssrPosts.length > 0) {
+            networkBuffer.push(...ssrPosts);
+          }
+        }
+
+        const absorbNetworkPosts = (): number => {
+          let added = 0;
+          while (networkBuffer.length > 0 && collected.size < maxItems) {
+            const item = networkBuffer.shift();
+            if (!item || collected.has(item.external_id)) continue;
+            collected.set(item.external_id, item);
+            networkExtractedCount += 1;
+            added += 1;
+          }
+          networkBuffer.length = 0;
+          return added;
+        };
+
+        let stagnantRounds = 0;
+        for (let round = 0; round <= maxScrollRounds; round += 1) {
+          const netAdded = absorbNetworkPosts();
+
+          let domAdded = 0;
+          if (collected.size < maxItems && (netAdded === 0 || round > 0)) {
+            const domItems = await extractSocialPostsFromDom(page, platform);
+            for (const item of domItems) {
+              if (collected.size >= maxItems) break;
+              if (collected.has(item.external_id)) continue;
+              collected.set(item.external_id, item);
+              domFallbackCount += 1;
+              domAdded += 1;
+            }
+          }
+
+          const roundAdded = netAdded + domAdded;
+          if (roundAdded > 0) {
+            stagnantRounds = 0;
+            log(
+              `[${platform}] Round ${round}: +${roundAdded} post (network=${netAdded}, dom=${domAdded}, total=${collected.size}/${maxItems})`,
+              'info'
+            );
+          } else {
+            stagnantRounds += 1;
+          }
+
+          if (collected.size >= maxItems) {
+            log(
+              `[${platform}] Batas target ${maxItems} item tercapai. Menghentikan scroll.`,
+              'info'
+            );
+            break;
+          }
+
+          if (stagnantRounds >= 3) {
+            log(
+              `[${platform}] Tidak ada post baru setelah ${stagnantRounds} scroll berturut-turut. Mengakhiri pencarian.`,
+              'info'
+            );
+            break;
+          }
+
+          if (round === maxScrollRounds) {
+            break;
+          }
+
+          const scrollDelta = randomIntInclusive(750, 1200);
+          await page.mouse.wheel(0, scrollDelta);
+          await page
+            .evaluate((delta) => {
+              window.scrollBy({ top: delta, behavior: 'smooth' });
+            }, Math.round(scrollDelta * 0.5))
+            .catch(() => {});
+
+          const delayMs = randomIntInclusive(minScrollDelayMs, maxScrollDelayMs);
+          log(
+            `[${platform}] Scroll #${round + 1} (${scrollDelta}px), menunggu ${(delayMs / 1000).toFixed(1)}s...`,
+            'info',
+            { delayMs, collected: collected.size, maxItems }
+          );
+          await sleep(delayMs);
+
+          // Check mid-run in case platform popped a login wall after scroll
+          const midAuthState = await detectAuthState(context, page, platform);
+          if (midAuthState === 'unauthenticated') {
+            throw new SocialNotLoggedInError(platform);
+          }
+        }
+
+        const results = Array.from(collected.values()).slice(0, maxItems);
+        log(
+          `[${platform}] Selesai scraping ${label}: ${results.length} post terkumpul (network=${networkExtractedCount}, domFallback=${domFallbackCount}).`,
+          'success',
+          {
+            total: results.length,
+            networkExtractedCount,
+            domFallbackCount,
+          }
+        );
+
+        return results;
+      } finally {
+        if (page && responseHandler) {
+          page.off('response', responseHandler);
+        }
+        if (context) {
+          try {
+            await context.close();
+            log(`[${platform}] Context browser Chromium berhasil ditutup.`, 'info');
+          } catch (closeErr) {
+            const msg = closeErr instanceof Error ? closeErr.message : String(closeErr);
+            log(`[${platform}] Peringatan saat menutup context browser: ${msg}`, 'warn');
+          }
+        }
+      }
+    },
+    {
+      onWait: ({ activeHolder, queuePosition }) => {
+        log(
+          `[${platform}] Menunggu browserLock (sedang dipakai oleh ${activeHolder ?? 'unknown'}, posisi antrean #${queuePosition})...`,
+          'info'
+        );
+      },
+    }
+  );
+}
