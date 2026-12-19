@@ -1,0 +1,45 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+data/
+*.tsbuildinfo
+*.log
+.DS_Store
+Thumbs.db
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Environment variables (tetap simpan .env.example di Git)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Data persisten, SQLite & sesi login Playwright (WAJIB)
+data/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+
+# Logs & test artifacts
+logs/
+*.log
+npm-debug.log*
+playwright-report/
+test-results/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

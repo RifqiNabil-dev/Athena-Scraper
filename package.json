@@ -1,0 +1,21 @@
+{
+  "name": "athena-scraper",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/server",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c cyan,yellow \"npm run dev:server\" \"npm run dev:web\"",
+    "dev:server": "npm --workspace=apps/server run dev",
+    "dev:web": "npm --workspace=apps/web run dev",
+    "build": "npm --workspace=apps/server run build && npm --workspace=apps/web run build",
+    "typecheck": "npm --workspace=apps/server run typecheck && npm --workspace=apps/web run typecheck",
+    "start": "npm --workspace=apps/server run start"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.7.3"
+  }
+}
