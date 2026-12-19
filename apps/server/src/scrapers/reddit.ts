@@ -2,11 +2,15 @@ import { chromium, type BrowserContext } from 'playwright';
 import { env } from '../config/env.js';
 import { getBrowserProfilePath } from '../config/paths.js';
 import { withBrowserLock } from '../services/browserLock.js';
+import { getSocialProfileStatus } from './playwrightSocial.js';
 import type { NormalizedRawPost, ScrapeLogger } from './types.js';
 
 export const DEFAULT_REDDIT_USER_AGENT =
   'windows:com.athena.painpoint:v0.2.0 (by /u/athena_local_research)';
 export const REDDIT_PAGE_DELAY_MS = 2000;
+export const REDDIT_RSS_SPLIT_DELAY_MS = 1500;
+
+let hasSeenDirectJson403 = false;
 
 export type RedditSort = 'relevance' | 'hot' | 'top' | 'new' | 'comments';
 export type RedditTimeFilter = 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
@@ -198,6 +202,29 @@ function buildOldRedditHtmlUrl(params: {
 
   const qs = queryParams.toString();
   return `https://old.reddit.com/r/${subreddits.join('+')}/new/${qs ? `?${qs}` : ''}`;
+}
+
+function buildModernRedditHtmlUrl(params: {
+  subreddits: string[];
+  searchQuery: string;
+  sort: RedditSort;
+  timeFilter: RedditTimeFilter;
+}): string {
+  const { subreddits, searchQuery, sort, timeFilter } = params;
+  const queryParams = new URLSearchParams();
+
+  if (searchQuery) {
+    queryParams.set('q', searchQuery);
+    queryParams.set('sort', sort);
+    queryParams.set('t', timeFilter);
+    if (subreddits.length > 0) {
+      queryParams.set('restrict_sr', '1');
+      return `https://www.reddit.com/r/${subreddits.join('+')}/search/?${queryParams.toString()}`;
+    }
+    return `https://www.reddit.com/search/?${queryParams.toString()}`;
+  }
+
+  return `https://www.reddit.com/r/${subreddits.join('+')}/new/`;
 }
 
 function decodeXmlEntities(text: string): string {
@@ -445,7 +472,135 @@ class RedditHttp403Error extends Error {
   }
 }
 
-async function scrapeRedditViaRss(params: {
+class RedditRssHttp404Error extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RedditRssHttp404Error';
+  }
+}
+
+async function fetchRssPagesForSubreddits(params: {
+  subreddits: string[];
+  searchQuery: string;
+  sort: RedditSort;
+  timeFilter: RedditTimeFilter;
+  pageLimit: number;
+  maxPages: number;
+  maxItems: number;
+  userAgent: string;
+  baseUrl: string;
+  targetDesc: string;
+  results: NormalizedRawPost[];
+  seenIds: Set<string>;
+  log: ScrapeLogger;
+}): Promise<void> {
+  const {
+    subreddits,
+    searchQuery,
+    sort,
+    timeFilter,
+    pageLimit,
+    maxPages,
+    maxItems,
+    userAgent,
+    baseUrl,
+    targetDesc,
+    results,
+    seenIds,
+    log,
+  } = params;
+
+  const defaultSub = subreddits.length === 1 ? subreddits[0] : undefined;
+  let after: string | undefined;
+
+  for (let page = 1; page <= maxPages; page += 1) {
+    if (results.length >= maxItems) break;
+
+    if (page > 1) {
+      log(
+        `[reddit][rss] Waiting ${REDDIT_PAGE_DELAY_MS}ms before fetching RSS page ${page}...`,
+        'info'
+      );
+      await sleep(REDDIT_PAGE_DELAY_MS);
+    }
+
+    const rssUrl = buildRedditUrl({
+      subreddits,
+      searchQuery,
+      sort,
+      timeFilter,
+      pageLimit,
+      after,
+      baseUrl,
+      format: 'rss',
+    });
+
+    log(`[reddit][rss] Fetching RSS page ${page}: ${targetDesc}`, 'info');
+    let response = await fetchWithTimeout(
+      rssUrl,
+      userAgent,
+      'application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
+    );
+
+    if (response.status === 429) {
+      const retryAfterHeader = Number(response.headers.get('retry-after'));
+      const waitMs =
+        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+          ? Math.min(15000, Math.max(3000, retryAfterHeader * 1000))
+          : 5000;
+      log(
+        `[reddit][rss] Rate limited (429). Waiting ${waitMs}ms before retrying once...`,
+        'warn'
+      );
+      await sleep(waitMs);
+      response = await fetchWithTimeout(
+        rssUrl,
+        userAgent,
+        'application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
+      );
+    }
+
+    if (response.status === 403) {
+      throw new RedditHttp403Error('Reddit RSS endpoint returned HTTP 403 Blocked');
+    }
+
+    if (response.status === 404) {
+      throw new RedditRssHttp404Error(
+        `Reddit RSS endpoint returned HTTP 404 ${response.statusText || 'Not Found'}`
+      );
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        `Reddit RSS endpoint returned HTTP ${response.status} ${response.statusText}`
+      );
+    }
+
+    const xmlText = await response.text();
+    const { entries, lastFullname } = parseRedditAtomFeed(xmlText, defaultSub);
+
+    let pageAdded = 0;
+    for (const entry of entries) {
+      if (results.length >= maxItems) break;
+      if (seenIds.has(entry.external_id)) continue;
+      seenIds.add(entry.external_id);
+      results.push(entry);
+      pageAdded += 1;
+    }
+
+    log(
+      `[reddit][rss] Page ${page} (${targetDesc}): parsed ${entries.length} Atom entries, collected ${pageAdded} (${results.length}/${maxItems} total)`,
+      'info'
+    );
+
+    if (!lastFullname || lastFullname === after || entries.length === 0 || pageAdded === 0) {
+      break;
+    }
+    after = lastFullname;
+  }
+}
+
+export async function scrapeRedditViaRss(params: {
   subreddits: string[];
   searchQuery: string;
   sort: RedditSort;
@@ -474,82 +629,85 @@ async function scrapeRedditViaRss(params: {
 
   const results: NormalizedRawPost[] = [];
   const seenIds = new Set<string>();
-  const defaultSub = subreddits.length === 1 ? subreddits[0] : undefined;
-  let after: string | undefined;
 
-  for (let page = 1; page <= maxPages; page += 1) {
-    if (results.length >= maxItems) break;
-
-    if (page > 1) {
-      log(`[reddit][rss] Waiting ${REDDIT_PAGE_DELAY_MS}ms before fetching RSS page ${page}...`, 'info');
-      await sleep(REDDIT_PAGE_DELAY_MS);
-    }
-
-    const rssUrl = buildRedditUrl({
+  try {
+    await fetchRssPagesForSubreddits({
       subreddits,
       searchQuery,
       sort,
       timeFilter,
       pageLimit,
-      after,
-      baseUrl,
-      format: 'rss',
-    });
-
-    log(`[reddit][rss] Fetching RSS page ${page}: ${targetDesc}`, 'info');
-    let response = await fetchWithTimeout(
-      rssUrl,
+      maxPages,
+      maxItems,
       userAgent,
-      'application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
-    );
-
-    if (response.status === 429) {
-      const retryAfterHeader = Number(response.headers.get('retry-after'));
-      const waitMs =
-        Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
-          ? Math.min(15000, Math.max(3000, retryAfterHeader * 1000))
-          : 5000;
-      log(`[reddit][rss] Rate limited (429). Waiting ${waitMs}ms before retrying once...`, 'warn');
-      await sleep(waitMs);
-      response = await fetchWithTimeout(
-        rssUrl,
-        userAgent,
-        'application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
-      );
+      baseUrl,
+      targetDesc,
+      results,
+      seenIds,
+      log,
+    });
+    return results;
+  } catch (err) {
+    if (!(err instanceof RedditRssHttp404Error) || subreddits.length <= 1) {
+      throw err;
     }
 
-    if (response.status === 403) {
-      throw new RedditHttp403Error('Reddit RSS endpoint returned HTTP 403 Blocked');
-    }
-
-    if (!response.ok) {
-      throw new Error(`Reddit RSS endpoint returned HTTP ${response.status} ${response.statusText}`);
-    }
-
-    const xmlText = await response.text();
-    const { entries, lastFullname } = parseRedditAtomFeed(xmlText, defaultSub);
-
-    let pageAdded = 0;
-    for (const entry of entries) {
-      if (results.length >= maxItems) break;
-      if (seenIds.has(entry.external_id)) continue;
-      seenIds.add(entry.external_id);
-      results.push(entry);
-      pageAdded += 1;
-    }
-
+    const splitSubs = subreddits.slice(0, 3);
     log(
-      `[reddit][rss] Page ${page}: parsed ${entries.length} Atom entries, collected ${pageAdded} (${results.length}/${maxItems} total)`,
-      'info'
+      `[reddit][rss] Multi-subreddit RSS (${targetDesc}) mengembalikan HTTP 404. Memecah request .rss per subreddit (maks ${splitSubs.length} subreddit pertama: ${splitSubs.map((s) => `r/${s}`).join(', ')}, jeda ${REDDIT_RSS_SPLIT_DELAY_MS}ms)...`,
+      'warn'
     );
 
-    if (!lastFullname || lastFullname === after || entries.length === 0 || pageAdded === 0) {
-      break;
-    }
-    after = lastFullname;
-  }
+    let anySubSucceeded = false;
+    let lastSplitErr: unknown = err;
+    const pagesPerSub = Math.max(1, Math.min(2, maxPages));
 
-  return results;
+    for (let i = 0; i < splitSubs.length; i += 1) {
+      if (results.length >= maxItems) break;
+      if (i > 0) {
+        log(
+          `[reddit][rss] Menunggu ${REDDIT_RSS_SPLIT_DELAY_MS}ms sebelum request .rss untuk r/${splitSubs[i]}...`,
+          'info'
+        );
+        await sleep(REDDIT_RSS_SPLIT_DELAY_MS);
+      }
+
+      const sub = splitSubs[i];
+      try {
+        await fetchRssPagesForSubreddits({
+          subreddits: [sub],
+          searchQuery,
+          sort,
+          timeFilter,
+          pageLimit,
+          maxPages: pagesPerSub,
+          maxItems,
+          userAgent,
+          baseUrl,
+          targetDesc: `r/${sub}`,
+          results,
+          seenIds,
+          log,
+        });
+        anySubSucceeded = true;
+      } catch (subErr) {
+        if (subErr instanceof RedditHttp403Error) {
+          throw subErr;
+        }
+        lastSplitErr = subErr;
+        const msg = subErr instanceof Error ? subErr.message : String(subErr);
+        log(`[reddit][rss] Permintaan .rss untuk r/${sub} gagal (${msg}); lanjut subreddit berikutnya.`, 'warn');
+      }
+    }
+
+    if (!anySubSucceeded) {
+      throw lastSplitErr instanceof Error
+        ? lastSplitErr
+        : new Error('Reddit RSS per-subreddit fallback returned HTTP 404');
+    }
+
+    return results;
+  }
 }
 
 function buildRedditChromiumArgs(): string[] {
@@ -614,7 +772,9 @@ async function scrapeRedditViaPlaywright(params: {
         const page = context.pages()[0] ?? (await context.newPage());
         const results: NormalizedRawPost[] = [];
         const seenIds = new Set<string>();
+        const profileInitialized = getSocialProfileStatus('reddit').initialized;
         let blockedCount = 0;
+        let sawNetworkSecurityBlock = false;
 
         // Strategy A: Try .json endpoint inside real Chromium browser
         let jsonWorked = false;
@@ -636,21 +796,36 @@ async function scrapeRedditViaPlaywright(params: {
             format: 'json',
           });
 
-          log(`[reddit][playwright] Membuka .json di Chromium (halaman ${pageNum}): ${targetDesc}`, 'info');
+          log(
+            `[reddit][playwright] Membuka .json di Chromium (halaman ${pageNum}): ${targetDesc}`,
+            'info'
+          );
           const navRes = await page.goto(jsonUrl, {
             waitUntil: 'domcontentloaded',
             timeout: 35_000,
           });
           const navStatus = navRes?.status() ?? 0;
-          if (navStatus === 403) {
+
+          const rawText = await page
+            .evaluate(() => {
+              const pre = document.querySelector('pre');
+              return (pre ? pre.textContent : document.body ? document.body.innerText : '') || '';
+            })
+            .catch(() => '');
+
+          if (/blocked by network security/i.test(rawText)) {
+            sawNetworkSecurityBlock = true;
             blockedCount += 1;
             break;
           }
 
-          const rawText = await page.evaluate(() => {
-            const pre = document.querySelector('pre');
-            return (pre ? pre.textContent : document.body ? document.body.innerText : '') || '';
-          });
+          if (
+            navStatus === 403 ||
+            /whoa there, pardner|you've been blocked|prove your humanity/i.test(rawText)
+          ) {
+            blockedCount += 1;
+            break;
+          }
 
           const trimmed = rawText.trim();
           if (!trimmed.startsWith('{')) {
@@ -691,6 +866,7 @@ async function scrapeRedditViaPlaywright(params: {
           timeFilter,
         });
         const defaultSub = subreddits.length === 1 ? subreddits[0] : '';
+        let oldRedditBlocked = false;
 
         for (let pageNum = 1; pageNum <= maxPages && nextHtmlUrl; pageNum += 1) {
           if (results.length >= maxItems) break;
@@ -708,6 +884,13 @@ async function scrapeRedditViaPlaywright(params: {
           });
           const navStatus = navRes?.status() ?? 0;
           if (navStatus === 403) {
+            const bodyPreview = await page
+              .evaluate(() => (document.body ? document.body.innerText : '').slice(0, 1000))
+              .catch(() => '');
+            if (/blocked by network security/i.test(bodyPreview)) {
+              sawNetworkSecurityBlock = true;
+            }
+            oldRedditBlocked = true;
             blockedCount += 1;
             break;
           }
@@ -724,15 +907,23 @@ async function scrapeRedditViaPlaywright(params: {
             }> = [];
             const localSeen = new Set<string>();
 
-            // 1. old.reddit.com search results (.search-result)
-            const searchNodes = document.querySelectorAll('.search-result');
+            // 1. old.reddit.com search results (.search-result & .search-result-link)
+            const searchNodes = document.querySelectorAll('.search-result, .search-result-link');
             for (let i = 0; i < searchNodes.length; i += 1) {
               const el = searchNodes[i];
-              if (el.classList.contains('promoted') || el.getAttribute('data-promoted') === 'true') {
+              if (
+                el.classList.contains('promoted') ||
+                el.classList.contains('promotedlink') ||
+                el.getAttribute('data-promoted') === 'true'
+              ) {
                 continue;
               }
-              const titleLink = el.querySelector('a.search-title') as HTMLAnchorElement | null;
-              const commentsLink = el.querySelector('a.search-comments') as HTMLAnchorElement | null;
+              const titleLink = el.querySelector(
+                'a.search-title, header a, a.search-link'
+              ) as HTMLAnchorElement | null;
+              const commentsLink = el.querySelector(
+                'a.search-comments, a[href*="/comments/"]'
+              ) as HTMLAnchorElement | null;
               const href =
                 (commentsLink && commentsLink.getAttribute('href')) ||
                 (titleLink && titleLink.getAttribute('href')) ||
@@ -747,17 +938,20 @@ async function scrapeRedditViaPlaywright(params: {
               if (!externalId || localSeen.has(externalId)) continue;
 
               const title = (titleLink ? titleLink.textContent : '')?.trim() || '';
-              const bodyEl = el.querySelector('.search-result-body .md, .search-expando .md');
+              const bodyEl = el.querySelector(
+                '.search-result-body .md, .search-expando .md, .search-result-body'
+              );
               const body = (bodyEl ? bodyEl.textContent : '')?.trim() || '';
               if (!title && !body) continue;
 
-              const subLink = el.querySelector('a.search-subreddit-link');
-              const subText = (subLink ? subLink.textContent : '')?.trim().replace(/^\/?r\//i, '') || '';
+              const subLink = el.querySelector('a.search-subreddit-link, a.subreddit');
+              const subText =
+                (subLink ? subLink.textContent : '')?.trim().replace(/^\/?r\//i, '') || '';
               const subUrlMatch = href.match(/\/r\/([A-Za-z0-9_]+)\//i);
               const subreddit = subText || (subUrlMatch ? subUrlMatch[1] : fallbackSub);
 
               let score: number | null = null;
-              const scoreEl = el.querySelector('.search-score');
+              const scoreEl = el.querySelector('.search-score, .score.unvoted, .score');
               if (scoreEl) {
                 const m = (scoreEl.textContent || '').replace(/,/g, '').match(/-?\d+/);
                 if (m) {
@@ -781,111 +975,108 @@ async function scrapeRedditViaPlaywright(params: {
               });
             }
 
-            // 2. old.reddit.com listing (.thing[data-fullname^="t3_"])
-            if (items.length === 0) {
-              const things = document.querySelectorAll('div.thing[data-fullname^="t3_"]');
-              for (let i = 0; i < things.length; i += 1) {
-                const el = things[i];
-                if (
-                  el.classList.contains('promoted') ||
-                  el.getAttribute('data-promoted') === 'true'
-                ) {
-                  continue;
+            // 2. old.reddit.com listing (.thing.link & div.thing[data-fullname^="t3_"])
+            const things = document.querySelectorAll(
+              '.thing.link, div.thing[data-fullname^="t3_"]'
+            );
+            for (let i = 0; i < things.length; i += 1) {
+              const el = things[i];
+              if (
+                el.classList.contains('promoted') ||
+                el.classList.contains('promotedlink') ||
+                el.getAttribute('data-promoted') === 'true'
+              ) {
+                continue;
+              }
+              const titleEl = el.querySelector('a.title, p.title a, a.search-title');
+              const commentsEl = el.querySelector('a.comments, a[href*="/comments/"]');
+              const permalink =
+                el.getAttribute('data-permalink') ||
+                (commentsEl ? commentsEl.getAttribute('href') : '') ||
+                (titleEl ? titleEl.getAttribute('href') : '') ||
+                '';
+
+              const fullnameAttr = (el.getAttribute('data-fullname') || '').trim();
+              const domIdMatch = (el.getAttribute('id') || '').match(/thing_(t3_[A-Za-z0-9]+)/i);
+              const classMatch = (el.className || '').match(/\bid-(t3_[A-Za-z0-9]+)\b/i);
+              const urlIdMatch = permalink.match(/\/comments\/([A-Za-z0-9]+)/i);
+              const externalId = /^t3_[A-Za-z0-9]+$/i.test(fullnameAttr)
+                ? fullnameAttr
+                : domIdMatch
+                  ? domIdMatch[1]
+                  : classMatch
+                    ? classMatch[1]
+                    : urlIdMatch
+                      ? `t3_${urlIdMatch[1]}`
+                      : '';
+              if (!externalId || localSeen.has(externalId)) continue;
+
+              const title = (titleEl ? titleEl.textContent : '')?.trim() || '';
+              const bodyEl = el.querySelector('.expando .md, .usertext-body .md');
+              const body = (bodyEl ? bodyEl.textContent : '')?.trim() || '';
+              if (!title && !body) continue;
+
+              const subLink = el.querySelector('a.subreddit');
+              const subLinkText =
+                (subLink ? subLink.textContent : '')?.trim().replace(/^\/?r\//i, '') || '';
+              const subUrlMatch = permalink.match(/\/r\/([A-Za-z0-9_]+)\//i);
+              const subreddit = (
+                el.getAttribute('data-subreddit') ||
+                subLinkText ||
+                (subUrlMatch ? subUrlMatch[1] : '') ||
+                fallbackSub ||
+                ''
+              ).trim();
+
+              let score: number | null = null;
+              const rawScore = el.getAttribute('data-score');
+              if (rawScore !== null) {
+                const parsedScore = Number(rawScore);
+                if (Number.isFinite(parsedScore)) score = parsedScore;
+              } else {
+                const scoreEl = el.querySelector('.score.unvoted, .score');
+                if (scoreEl) {
+                  const m = (scoreEl.textContent || '').replace(/,/g, '').match(/-?\d+/);
+                  if (m) {
+                    const n = Number(m[0]);
+                    if (Number.isFinite(n)) score = n;
+                  }
                 }
-                const externalId = (el.getAttribute('data-fullname') || '').trim();
-                if (!externalId || localSeen.has(externalId)) continue;
-
-                const titleEl = el.querySelector('a.title');
-                const title = (titleEl ? titleEl.textContent : '')?.trim() || '';
-                const commentsEl = el.querySelector('a.comments');
-                const permalink =
-                  el.getAttribute('data-permalink') ||
-                  (commentsEl ? commentsEl.getAttribute('href') : '') ||
-                  (titleEl ? titleEl.getAttribute('href') : '') ||
-                  '';
-                if (!title) continue;
-
-                const subreddit = (el.getAttribute('data-subreddit') || fallbackSub || '').trim();
-                const rawScore = el.getAttribute('data-score');
-                const parsedScore = rawScore !== null ? Number(rawScore) : NaN;
-                const score = Number.isFinite(parsedScore) ? parsedScore : null;
-
-                const timeEl = el.querySelector('time[datetime]');
-                const postedAt = timeEl ? timeEl.getAttribute('datetime') : null;
-
-                localSeen.add(externalId);
-                items.push({
-                  external_id: externalId,
-                  url: permalink,
-                  title,
-                  body: '',
-                  subreddit,
-                  score,
-                  posted_at: postedAt,
-                });
               }
-            }
 
-            // 3. Modern shreddit-post fallback if Reddit redirected to www.reddit.com
-            if (items.length === 0) {
-              const shredditPosts = document.querySelectorAll('shreddit-post');
-              for (let i = 0; i < shredditPosts.length; i += 1) {
-                const el = shredditPosts[i];
-                const rawId = (el.getAttribute('id') || '').trim();
-                const permalink = (el.getAttribute('permalink') || '').trim();
-                const idMatch = permalink.match(/\/comments\/([A-Za-z0-9]+)/i);
-                const externalId = /^t3_[A-Za-z0-9]+$/i.test(rawId)
-                  ? rawId
-                  : idMatch
-                    ? `t3_${idMatch[1]}`
-                    : '';
-                if (!externalId || localSeen.has(externalId)) continue;
+              const timeEl = el.querySelector('time[datetime]');
+              const postedAt = timeEl ? timeEl.getAttribute('datetime') : null;
 
-                const title = (el.getAttribute('post-title') || '').trim();
-                const bodySlot = el.querySelector('[slot="text-body"]');
-                const body = (bodySlot ? bodySlot.textContent : '')?.trim() || '';
-                if (!title && !body) continue;
-
-                const subreddit = (
-                  el.getAttribute('subreddit-prefixed-name') ||
-                  el.getAttribute('subreddit-name') ||
-                  fallbackSub ||
-                  ''
-                )
-                  .trim()
-                  .replace(/^\/?r\//i, '');
-                const rawScore = el.getAttribute('score');
-                const parsedScore = rawScore !== null ? Number(rawScore) : NaN;
-                const score = Number.isFinite(parsedScore) ? parsedScore : null;
-                const postedAt = el.getAttribute('created-timestamp') || null;
-
-                localSeen.add(externalId);
-                items.push({
-                  external_id: externalId,
-                  url: permalink,
-                  title,
-                  body,
-                  subreddit,
-                  score,
-                  posted_at: postedAt,
-                });
-              }
+              localSeen.add(externalId);
+              items.push({
+                external_id: externalId,
+                url: permalink,
+                title,
+                body,
+                subreddit,
+                score,
+                posted_at: postedAt,
+              });
             }
 
             const nextLink = document.querySelector(
               'a[rel*="next"], span.nextprev a[rel*="next"]'
             ) as HTMLAnchorElement | null;
             const nextHref = nextLink ? nextLink.href : null;
-            const pageText = (document.body ? document.body.innerText : '').slice(0, 600);
+            const pageText = (document.body ? document.body.innerText : '').slice(0, 1000);
+            const sawNetworkSecurity = /blocked by network security/i.test(pageText);
             const looksBlocked =
-              /whoa there, pardner|you've been blocked|blocked by network security|prove your humanity/i.test(
-                pageText
-              );
+              sawNetworkSecurity ||
+              /whoa there, pardner|you've been blocked|prove your humanity/i.test(pageText);
 
-            return { items, nextHref, looksBlocked };
+            return { items, nextHref, looksBlocked, sawNetworkSecurity };
           }, defaultSub);
 
+          if (extracted.sawNetworkSecurity) {
+            sawNetworkSecurityBlock = true;
+          }
           if (extracted.looksBlocked && extracted.items.length === 0) {
+            oldRedditBlocked = true;
             blockedCount += 1;
             break;
           }
@@ -929,7 +1120,7 @@ async function scrapeRedditViaPlaywright(params: {
           }
 
           log(
-            `[reddit][playwright] HTML page ${pageNum}: found ${extracted.items.length}, collected ${pageAdded} (${results.length}/${maxItems} total)`,
+            `[reddit][playwright] old.reddit.com HTML page ${pageNum}: found ${extracted.items.length}, collected ${pageAdded} (${results.length}/${maxItems} total)`,
             'info'
           );
 
@@ -939,10 +1130,291 @@ async function scrapeRedditViaPlaywright(params: {
           nextHtmlUrl = extracted.nextHref;
         }
 
-        if (results.length === 0 && blockedCount > 0) {
-          throw new RedditHttp403Error(
-            'Reddit menolak akses HTTP 403 Blocked pada .json, .rss, dan Playwright Chromium. Opsional: jalankan `npm run login:social -- --platform=reddit` untuk menyimpan sesi login Reddit.'
+        // Strategy C: If old.reddit.com returned 0 items without block screen (or logged-in profile is ready),
+        // load www.reddit.com HTML in the same Chromium session and extract shreddit-post / a[href*="/comments/"]
+        if (results.length === 0 && (!oldRedditBlocked || profileInitialized)) {
+          const modernUrl = buildModernRedditHtmlUrl({
+            subreddits,
+            searchQuery,
+            sort,
+            timeFilter,
+          });
+          log(
+            `[reddit][playwright] old.reddit.com menghasilkan 0 item; membuka www.reddit.com HTML di Chromium yang sama: ${targetDesc}`,
+            'info'
           );
+
+          const navRes = await page.goto(modernUrl, {
+            waitUntil: 'domcontentloaded',
+            timeout: 35_000,
+          });
+          const navStatus = navRes?.status() ?? 0;
+
+          if (navStatus === 403) {
+            const bodyPreview = await page
+              .evaluate(() => (document.body ? document.body.innerText : '').slice(0, 1000))
+              .catch(() => '');
+            if (/blocked by network security/i.test(bodyPreview)) {
+              sawNetworkSecurityBlock = true;
+            }
+            blockedCount += 1;
+          } else {
+            await page
+              .locator('shreddit-post, a[href*="/comments/"]')
+              .first()
+              .waitFor({ state: 'attached', timeout: 8_000 })
+              .catch(() => {});
+
+            const modernExtracted = await page.evaluate((fallbackSub) => {
+              const items: Array<{
+                external_id: string;
+                url: string;
+                title: string;
+                body: string;
+                subreddit: string;
+                score: number | null;
+                posted_at: string | null;
+              }> = [];
+              const localSeen = new Set<string>();
+
+              // 1. shreddit-post elements
+              const shredditPosts = document.querySelectorAll('shreddit-post');
+              for (let i = 0; i < shredditPosts.length; i += 1) {
+                const el = shredditPosts[i];
+                const rawId = (el.getAttribute('id') || '').trim();
+                const permalink = (
+                  el.getAttribute('permalink') ||
+                  el.getAttribute('content-href') ||
+                  ''
+                ).trim();
+                const idMatch = permalink.match(/\/comments\/([A-Za-z0-9]+)/i);
+                const externalId = /^t3_[A-Za-z0-9]+$/i.test(rawId)
+                  ? rawId
+                  : idMatch
+                    ? `t3_${idMatch[1]}`
+                    : '';
+                if (!externalId || localSeen.has(externalId)) continue;
+
+                const titleEl = el.querySelector(
+                  '[slot="title"], h1, h2, h3, a[id^="post-title"]'
+                ) as HTMLElement | null;
+                const title =
+                  (el.getAttribute('post-title') || '').trim() ||
+                  (titleEl ? titleEl.innerText || titleEl.textContent || '' : '').trim();
+                const bodySlot = el.querySelector(
+                  '[slot="text-body"], [data-click-id="text"]'
+                ) as HTMLElement | null;
+                const body = (bodySlot ? bodySlot.innerText || bodySlot.textContent || '' : '').trim();
+                if (!title && !body) continue;
+
+                const subUrlMatch = permalink.match(/\/r\/([A-Za-z0-9_]+)\//i);
+                const subreddit = (
+                  el.getAttribute('subreddit-prefixed-name') ||
+                  el.getAttribute('subreddit-name') ||
+                  (subUrlMatch ? subUrlMatch[1] : '') ||
+                  fallbackSub ||
+                  ''
+                )
+                  .trim()
+                  .replace(/^\/?r\//i, '');
+                const rawScore = el.getAttribute('score');
+                const parsedScore = rawScore !== null ? Number(rawScore) : NaN;
+                const score = Number.isFinite(parsedScore) ? parsedScore : null;
+                const timeEl = el.querySelector('time[datetime]');
+                const postedAt =
+                  el.getAttribute('created-timestamp') ||
+                  (timeEl ? timeEl.getAttribute('datetime') : null);
+
+                localSeen.add(externalId);
+                items.push({
+                  external_id: externalId,
+                  url: permalink,
+                  title,
+                  body,
+                  subreddit,
+                  score,
+                  posted_at: postedAt,
+                });
+              }
+
+              // 2. Modern search result links a[href*="/comments/"]
+              const anchors = document.querySelectorAll('a[href*="/comments/"]');
+              for (let i = 0; i < anchors.length; i += 1) {
+                const anchor = anchors[i] as HTMLAnchorElement;
+                const href = (anchor.getAttribute('href') || '').trim();
+                const idMatch = href.match(/\/comments\/([A-Za-z0-9]+)/i);
+                if (!idMatch) continue;
+                const postId = idMatch[1];
+                const externalId = `t3_${postId}`;
+                if (localSeen.has(externalId)) continue;
+
+                let container = anchor.closest(
+                  '[data-testid="search-post-unit"], [data-testid="search-sdui-post"], article, shreddit-post, [data-testid="post-container"]'
+                ) as HTMLElement | null;
+
+                if (!container) {
+                  let cur: HTMLElement | null = anchor.parentElement;
+                  for (let depth = 0; depth < 6 && cur; depth += 1) {
+                    const innerLinks = cur.querySelectorAll('a[href*="/comments/"]');
+                    let hasOtherPost = false;
+                    for (let k = 0; k < innerLinks.length; k += 1) {
+                      const innerHref = innerLinks[k].getAttribute('href') || '';
+                      const im = innerHref.match(/\/comments\/([A-Za-z0-9]+)/i);
+                      if (im && im[1].toLowerCase() !== postId.toLowerCase()) {
+                        hasOtherPost = true;
+                        break;
+                      }
+                    }
+                    if (hasOtherPost) break;
+                    container = cur;
+                    cur = cur.parentElement;
+                  }
+                }
+
+                let title = '';
+                if (container) {
+                  const titleNode = container.querySelector(
+                    '[data-testid="post-title-text"], [data-testid="post-title"], h1, h2, h3, [slot="title"]'
+                  ) as HTMLElement | null;
+                  if (titleNode) {
+                    title = (titleNode.innerText || titleNode.textContent || '').trim();
+                  }
+                }
+
+                if (!title) {
+                  let bestAnchorText = '';
+                  const scopeLinks = container
+                    ? container.querySelectorAll('a[href*="/comments/"]')
+                    : [anchor];
+                  for (let k = 0; k < scopeLinks.length; k += 1) {
+                    const aEl = scopeLinks[k] as HTMLElement;
+                    const t = (aEl.innerText || aEl.textContent || '').trim();
+                    if (!t) continue;
+                    if (/^\d+\s+(?:comments?|komentar)$/i.test(t)) continue;
+                    if (/^(?:view post|lihat postingan|share|bagikan)$/i.test(t)) continue;
+                    if (t.length > bestAnchorText.length) {
+                      bestAnchorText = t;
+                    }
+                  }
+                  title = bestAnchorText;
+                }
+
+                let body = '';
+                if (container) {
+                  const bodyNodes = container.querySelectorAll(
+                    '[data-testid="search-post-body"], [slot="text-body"], p'
+                  );
+                  const bodyParts: string[] = [];
+                  for (let b = 0; b < bodyNodes.length; b += 1) {
+                    const bn = bodyNodes[b] as HTMLElement;
+                    const bt = (bn.innerText || bn.textContent || '').trim();
+                    if (!bt || bt === title) continue;
+                    if (/^\d+\s+(?:comments?|votes?|upvotes?)$/i.test(bt)) continue;
+                    if (!bodyParts.includes(bt)) {
+                      bodyParts.push(bt);
+                    }
+                  }
+                  body = bodyParts.join('\n').trim();
+                }
+
+                if (!title && !body) continue;
+
+                const subUrlMatch = href.match(/\/r\/([A-Za-z0-9_]+)\/comments\//i);
+                const subNode = container
+                  ? container.querySelector('[data-testid="subreddit-name"]')
+                  : null;
+                const subText = (subNode ? subNode.textContent : '')?.trim().replace(/^\/?r\//i, '') || '';
+                const subreddit = (
+                  (subUrlMatch ? subUrlMatch[1] : '') ||
+                  subText ||
+                  fallbackSub ||
+                  ''
+                ).trim();
+
+                const timeAgo = container ? container.querySelector('faceplate-timeago[ts]') : null;
+                const timeEl = container ? container.querySelector('time[datetime]') : null;
+                const postedAt =
+                  (timeAgo ? timeAgo.getAttribute('ts') : null) ||
+                  (timeEl ? timeEl.getAttribute('datetime') : null);
+
+                localSeen.add(externalId);
+                items.push({
+                  external_id: externalId,
+                  url: href,
+                  title,
+                  body,
+                  subreddit,
+                  score: null,
+                  posted_at: postedAt,
+                });
+              }
+
+              const pageText = (document.body ? document.body.innerText : '').slice(0, 1000);
+              const sawNetworkSecurity = /blocked by network security/i.test(pageText);
+              const looksBlocked =
+                sawNetworkSecurity ||
+                /whoa there, pardner|you've been blocked|prove your humanity/i.test(pageText);
+
+              return { items, looksBlocked, sawNetworkSecurity };
+            }, defaultSub);
+
+            if (modernExtracted.sawNetworkSecurity) {
+              sawNetworkSecurityBlock = true;
+            }
+            if (modernExtracted.looksBlocked && modernExtracted.items.length === 0) {
+              blockedCount += 1;
+            } else {
+              let modernAdded = 0;
+              for (const item of modernExtracted.items) {
+                if (results.length >= maxItems) break;
+                if (seenIds.has(item.external_id)) continue;
+
+                const title = cleanBodyText(item.title);
+                const body = cleanBodyText(item.body);
+                if (!title && !body) continue;
+
+                const subredditPrefix = item.subreddit ? `[r/${item.subreddit}] ` : '';
+                const combined = title && body ? `${title}\n\n${body}` : title || body;
+                const content = `${subredditPrefix}${combined}`.slice(0, 10000);
+                const postUrl =
+                  normalizeRedditUrl(item.url) ||
+                  `https://www.reddit.com/comments/${item.external_id.slice(3)}/`;
+
+                let postedAt: string | null = null;
+                if (item.posted_at) {
+                  const dt = new Date(item.posted_at);
+                  if (!Number.isNaN(dt.getTime())) {
+                    postedAt = dt.toISOString();
+                  }
+                }
+                if (!postedAt) {
+                  postedAt = new Date().toISOString();
+                }
+
+                seenIds.add(item.external_id);
+                results.push({
+                  external_id: item.external_id,
+                  url: postUrl,
+                  content,
+                  rating_or_score: item.score,
+                  posted_at: postedAt,
+                });
+                modernAdded += 1;
+              }
+
+              log(
+                `[reddit][playwright] www.reddit.com HTML: found ${modernExtracted.items.length}, collected ${modernAdded} (${results.length}/${maxItems} total)`,
+                'info'
+              );
+            }
+          }
+        }
+
+        if (results.length === 0 && (blockedCount > 0 || sawNetworkSecurityBlock)) {
+          const message = sawNetworkSecurityBlock
+            ? 'Reddit memblokir halaman dengan pesan "blocked by network security" (HTTP 403 Blocked). Jalankan `npm run login:social -- --platform=reddit` untuk menyimpan sesi login Reddit di browser-profile/reddit lalu coba lagi.'
+            : 'Reddit menolak akses HTTP 403 Blocked (termasuk layar "blocked by network security") pada .json, .rss, dan Playwright Chromium. Jalankan `npm run login:social -- --platform=reddit` untuk menyimpan sesi login Reddit.';
+          throw new RedditHttp403Error(message);
         }
 
         return results;
@@ -996,10 +1468,35 @@ export async function scrapeReddit(
   const seenIds = new Set<string>();
 
   const targetDesc = subreddits.length > 0 ? `r/${subreddits.join('+')}` : 'global';
+  const redditProfileReady = realRedditHost && getSocialProfileStatus('reddit').initialized;
   log(
     `[reddit] Starting scrape (${targetDesc}, query="${searchQuery || '*'}", sort=${sort}, t=${timeFilter}, maxItems=${maxItems})`,
     'info'
   );
+
+  if (redditProfileReady && hasSeenDirectJson403) {
+    log(
+      '[reddit] Sesi browser-profile/reddit sudah siap & akses .json langsung sebelumnya HTTP 403 — langsung memakai Playwright Chromium...',
+      'info'
+    );
+    const pwResults = await scrapeRedditViaPlaywright({
+      subreddits,
+      searchQuery,
+      sort,
+      timeFilter,
+      pageLimit,
+      maxPages,
+      maxItems,
+      baseUrl,
+      targetDesc,
+      log,
+    });
+    log(
+      `[reddit] Finished scraping via Playwright Chromium (browser-profile/reddit): ${pwResults.length} post(s) collected`,
+      'success'
+    );
+    return pwResults;
+  }
 
   let after: string | undefined;
   let requestIndex = 0;
@@ -1044,6 +1541,61 @@ export async function scrapeReddit(
         throw new Error(
           'Reddit JSON endpoint returned HTTP 403 Blocked (Reddit menolak akses .json tanpa sesi dari IP/VPN saat ini)'
         );
+      }
+
+      hasSeenDirectJson403 = true;
+
+      if (redditProfileReady) {
+        log(
+          '[reddit] Endpoint .json tanpa sesi mengembalikan HTTP 403, tetapi browser-profile/reddit sudah siap — langsung memakai sesi login Playwright Chromium...',
+          'warn'
+        );
+        try {
+          const pwResults = await scrapeRedditViaPlaywright({
+            subreddits,
+            searchQuery,
+            sort,
+            timeFilter,
+            pageLimit,
+            maxPages,
+            maxItems,
+            baseUrl,
+            targetDesc,
+            log,
+          });
+          log(
+            `[reddit] Finished scraping via Playwright Chromium (browser-profile/reddit): ${pwResults.length} post(s) collected`,
+            'success'
+          );
+          return pwResults;
+        } catch (pwErr) {
+          const pwErrMsg = pwErr instanceof Error ? pwErr.message : String(pwErr);
+          if (/403|blocked by network security|Network error/i.test(pwErrMsg)) {
+            throw pwErr;
+          }
+          log(
+            `[reddit] Playwright dengan browser-profile/reddit gagal (${pwErrMsg}); mencoba cadangan RSS (.rss)...`,
+            'warn'
+          );
+          const rssBackup = await scrapeRedditViaRss({
+            subreddits,
+            searchQuery,
+            sort,
+            timeFilter,
+            pageLimit,
+            maxPages,
+            maxItems,
+            userAgent,
+            baseUrl,
+            targetDesc,
+            log,
+          });
+          log(
+            `[reddit] Finished scraping via cadangan RSS (.rss): ${rssBackup.length} post(s) collected`,
+            'success'
+          );
+          return rssBackup;
+        }
       }
 
       log(
@@ -1106,11 +1658,11 @@ export async function scrapeReddit(
           return pwResults;
         } catch (pwErr) {
           const pwErrMsg = pwErr instanceof Error ? pwErr.message : String(pwErr);
-          if (/403|Network error/i.test(pwErrMsg)) {
+          if (/403|blocked by network security|Network error/i.test(pwErrMsg)) {
             throw pwErr;
           }
           throw new Error(
-            `Reddit JSON & RSS returned HTTP 403 Blocked, dan Fallback Playwright gagal (${pwErrMsg}). Opsional: jalankan \`npm run login:social -- --platform=reddit\`.`
+            `Reddit JSON & RSS returned HTTP 403 Blocked ("blocked by network security"), dan Fallback Playwright gagal (${pwErrMsg}). Jalankan \`npm run login:social -- --platform=reddit\`.`
           );
         }
       }

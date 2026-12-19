@@ -26,6 +26,7 @@ import {
   type AnalyzeStatusPayload,
   type ImportAnalysisSummary,
   type SchedulerStatePayload,
+  type SocialLoginPlatform,
   type SocialPlatform,
   type SocialStatusPayload,
 } from '../lib/api';
@@ -99,7 +100,7 @@ export function ScrapeConsoleTab({
   const [redditTime, setRedditTime] = useState<'hour' | 'day' | 'week' | 'month' | 'year' | 'all'>('year');
   const [socialKeyword, setSocialKeyword] = useState('');
   const [socialHeadless, setSocialHeadless] = useState(true);
-  const [copiedSocialCmd, setCopiedSocialCmd] = useState<SocialPlatform | null>(null);
+  const [copiedSocialCmd, setCopiedSocialCmd] = useState<SocialLoginPlatform | null>(null);
   const [maxItems, setMaxItems] = useState(50);
 
   const [scraping, setScraping] = useState(false);
@@ -145,6 +146,8 @@ export function ScrapeConsoleTab({
   const socialCap = socialStatus?.maxItemsCap ?? SOCIAL_MAX_ITEMS_CAP;
   const threadsProfile = socialStatus?.profiles?.threads ?? socialStatus?.threads ?? null;
   const xProfile = socialStatus?.profiles?.x ?? socialStatus?.x ?? null;
+  const redditProfile = socialStatus?.profiles?.reddit ?? socialStatus?.reddit ?? null;
+  const redditReady = Boolean(redditProfile?.initialized);
   const activeSocialProfile = source === 'threads' ? threadsProfile : source === 'x' ? xProfile : null;
 
   const handleSelectSource = (nextSource: ScraperSource) => {
@@ -155,7 +158,7 @@ export function ScrapeConsoleTab({
     }
   };
 
-  const handleCopySocialLoginCommand = async (platform: SocialPlatform) => {
+  const handleCopySocialLoginCommand = async (platform: SocialLoginPlatform) => {
     const cmd = `npm run login:social -- --platform=${platform}`;
     const ok = await copyTextWithFallback(cmd);
     if (ok) {
@@ -564,6 +567,62 @@ export function ScrapeConsoleTab({
               </div>
             ) : source === 'reddit' ? (
               <div className="space-y-3.5">
+                {/* Optional Reddit Login Session Status Card */}
+                <div
+                  data-testid="social-status-reddit"
+                  className="space-y-2 rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] p-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-bold text-[#F2EFE9]">
+                        Sesi Reddit (Opsional, untuk atasi 403/VPN)
+                      </div>
+                      <p className="mt-0.5 font-mono text-[10px] text-[#A6A4B0]">
+                        {redditProfile?.path ?? 'browser-profile/reddit'}
+                      </p>
+                    </div>
+                    {redditReady ? (
+                      <NeoBadge
+                        variant="mint"
+                        size="xs"
+                        elevated={false}
+                        icon={<CheckCircle2 className="h-3 w-3" strokeWidth={2.5} />}
+                      >
+                        Profil Siap
+                      </NeoBadge>
+                    ) : (
+                      <NeoBadge
+                        variant="yellow"
+                        size="xs"
+                        elevated={false}
+                        icon={<ShieldAlert className="h-3 w-3" strokeWidth={2.5} />}
+                      >
+                        Belum Login
+                      </NeoBadge>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#262630] pt-2">
+                    <code className="font-mono text-[11px] font-bold text-[#F4D35E]">
+                      npm run login:social -- --platform=reddit
+                    </code>
+                    <NeoButton
+                      type="button"
+                      variant="surface"
+                      size="sm"
+                      onClick={() => void handleCopySocialLoginCommand('reddit')}
+                      leftIcon={
+                        copiedSocialCmd === 'reddit' ? (
+                          <Check className="h-3.5 w-3.5 text-[#5ED3C6]" strokeWidth={2.5} />
+                        ) : (
+                          <ClipboardCopy className="h-3.5 w-3.5" strokeWidth={2.5} />
+                        )
+                      }
+                    >
+                      {copiedSocialCmd === 'reddit' ? 'Disalin' : 'Copy'}
+                    </NeoButton>
+                  </div>
+                </div>
+
                 <div>
                   <label
                     htmlFor="reddit-subs"

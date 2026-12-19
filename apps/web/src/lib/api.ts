@@ -15,9 +15,10 @@ export interface HealthPayload {
 }
 
 export type SocialPlatform = 'threads' | 'x';
+export type SocialLoginPlatform = SocialPlatform | 'reddit';
 
 export interface SocialProfileInfo {
-  platform: SocialPlatform;
+  platform: SocialLoginPlatform;
   exists: boolean;
   initialized: boolean;
   path: string;
@@ -26,9 +27,10 @@ export interface SocialProfileInfo {
 
 export interface SocialStatusPayload {
   maxItemsCap: number;
-  profiles: Record<SocialPlatform, SocialProfileInfo>;
+  profiles: Record<SocialLoginPlatform, SocialProfileInfo>;
   threads: SocialProfileInfo;
   x: SocialProfileInfo;
+  reddit?: SocialProfileInfo;
   browserLock: {
     locked: boolean;
     activeHolder: string | null;

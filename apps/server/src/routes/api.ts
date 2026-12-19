@@ -327,6 +327,7 @@ apiRouter.get('/social/status', (_req, res, next) => {
       profiles,
       threads: profiles.threads,
       x: profiles.x,
+      reddit: profiles.reddit,
       browserLock: getBrowserLockState(),
     });
   } catch (err) {

@@ -14,7 +14,7 @@ export const SOCIAL_MIN_SCROLL_DELAY_MS = 2_000;
 export const SOCIAL_MAX_SCROLL_DELAY_MS = 5_000;
 
 export interface SocialProfileStatus {
-  platform: SocialPlatform;
+  platform: SocialLoginPlatform;
   exists: boolean;
   initialized: boolean;
   path: string;
@@ -71,7 +71,7 @@ export function clampSocialMaxItems(maxItems?: number): number {
   return Math.max(1, Math.min(SOCIAL_MAX_ITEMS_CAP, intVal));
 }
 
-export function getSocialProfileStatus(platform: SocialPlatform): SocialProfileStatus {
+export function getSocialProfileStatus(platform: SocialLoginPlatform): SocialProfileStatus {
   const profilePath = resolveBrowserProfilePath(platform);
   const exists = fs.existsSync(profilePath);
   let initialized = false;
@@ -93,10 +93,11 @@ export function getSocialProfileStatus(platform: SocialPlatform): SocialProfileS
   };
 }
 
-export function getAllSocialProfilesStatus(): Record<SocialPlatform, SocialProfileStatus> {
+export function getAllSocialProfilesStatus(): Record<SocialLoginPlatform, SocialProfileStatus> {
   return {
     threads: getSocialProfileStatus('threads'),
     x: getSocialProfileStatus('x'),
+    reddit: getSocialProfileStatus('reddit'),
   };
 }
 
@@ -587,8 +588,9 @@ async function detectAuthState(
 
       const hasContentNodes =
         plat === 'x'
-          ? document.querySelectorAll('article[data-testid="tweet"], article[role="article"]')
-              .length > 0
+          ? document.querySelectorAll(
+              'article a[href*="/status/"], article[data-testid="tweet"], article[role="article"]'
+            ).length > 0
           : document.querySelectorAll('a[href*="/post/"], a[href*="/t/"]').length > 0;
 
       return {
@@ -694,14 +696,52 @@ async function extractSocialPostsFromDom(
       const seen = new Set<string>();
       const origin = window.location.origin;
 
-      const articles = Array.from(
-        document.querySelectorAll('article[data-testid="tweet"], article[role="article"]')
-      );
+      const articles = document.querySelectorAll('article');
 
-      for (const article of articles) {
-        const textEl =
-          (article.querySelector('[data-testid="tweetText"]') as HTMLElement | null) ??
-          (article.querySelector('div[lang]') as HTMLElement | null);
+      for (let aIdx = 0; aIdx < articles.length; aIdx += 1) {
+        const article = articles[aIdx] as HTMLElement;
+        const links = article.querySelectorAll('a[href*="/status/"]');
+        if (links.length === 0) continue;
+
+        let username = '';
+        let externalId = '';
+        let matchedHref = '';
+        let matchedHasTime = false;
+
+        for (let l = 0; l < links.length; l += 1) {
+          const link = links[l];
+          if (link.closest('article') !== article) continue;
+          const href = link.getAttribute('href') || '';
+          const hasTime = Boolean(link.querySelector('time'));
+
+          const mWeb = href.match(/\/i\/(?:web\/)?status\/([0-9A-Za-z_-]+)/i);
+          const mUser = !mWeb ? href.match(/\/([^/?#]+)\/status\/([0-9A-Za-z_-]+)/) : null;
+
+          let candUser = '';
+          let candId = '';
+          if (mWeb) {
+            candUser = '';
+            candId = mWeb[1];
+          } else if (mUser) {
+            candUser = mUser[1].toLowerCase() === 'i' ? '' : mUser[1];
+            candId = mUser[2];
+          }
+
+          if (candId) {
+            if (!externalId || (hasTime && !matchedHasTime)) {
+              username = candUser;
+              externalId = candId;
+              matchedHref = href.replace(
+                /\/(?:analytics|retweets|quotes|likes|photo\/\d+|video\/\d+)(?:[/?#].*)?$/i,
+                ''
+              );
+              matchedHasTime = hasTime;
+              if (hasTime) break;
+            }
+          }
+        }
+
+        if (!externalId || seen.has(externalId)) continue;
 
         let isPromoted = Boolean(article.querySelector('[data-testid="promotedIndicator"]'));
         if (!isPromoted) {
@@ -709,8 +749,10 @@ async function extractSocialPostsFromDom(
           for (let m = 0; m < metaNodes.length; m += 1) {
             const node = metaNodes[m];
             if (node.children.length > 0) continue;
-            if (textEl && textEl.contains(node)) continue;
-            if (node.closest('[data-testid="tweetText"], [data-testid="User-Name"], a[href]')) {
+            if (node.closest('article') !== article) continue;
+            if (
+              node.closest('[data-testid="tweetText"], [data-testid="User-Name"], [lang], a[href]')
+            ) {
               continue;
             }
             const badgeText = (node.textContent || '').trim();
@@ -731,25 +773,258 @@ async function extractSocialPostsFromDom(
           continue;
         }
 
-        const links = Array.from(article.querySelectorAll('a[href*="/status/"]'));
-        let match: RegExpMatchArray | null = null;
-        let matchedHref = '';
-        for (const link of links) {
-          const href = link.getAttribute('href') || '';
-          const m = href.match(/\/([^/?#]+)\/status\/([0-9A-Za-z_-]+)/);
-          if (m) {
-            match = m;
-            matchedHref = href;
-            if (link.querySelector('time')) break;
+        const usernameLower = username.toLowerCase();
+        const handleLower = usernameLower ? `@${usernameLower}` : '';
+        let content = '';
+
+        // Tier 1: [data-testid="tweetText"]
+        const tweetTextNodes = article.querySelectorAll('[data-testid="tweetText"]');
+        const tier1Els: Element[] = [];
+        const tier1Parts: string[] = [];
+        for (let i = 0; i < tweetTextNodes.length; i += 1) {
+          const el = tweetTextNodes[i] as HTMLElement;
+          if (el.closest('article') !== article) continue;
+          let nested = false;
+          for (let j = 0; j < tier1Els.length; j += 1) {
+            if (tier1Els[j].contains(el)) {
+              nested = true;
+              break;
+            }
+          }
+          if (nested) continue;
+          const txt = (el.innerText || el.textContent || '').trim();
+          if (txt) {
+            tier1Els.push(el);
+            tier1Parts.push(txt);
+          }
+        }
+        if (tier1Parts.length > 0) {
+          content = tier1Parts.join('\n').trim();
+        }
+
+        // Tier 2: div[lang] or span[lang] not part of account name/handle
+        if (!content) {
+          const langNodes = article.querySelectorAll('div[lang], span[lang]');
+          const tier2Els: Element[] = [];
+          const tier2Parts: string[] = [];
+          for (let i = 0; i < langNodes.length; i += 1) {
+            const el = langNodes[i] as HTMLElement;
+            if (el.closest('article') !== article) continue;
+            if (
+              el.closest(
+                '[data-testid="User-Name"], [data-testid="UserName"], [data-testid="socialContext"], [role="group"], button, time'
+              )
+            ) {
+              continue;
+            }
+            const parentLink = el.closest('a[href]');
+            if (parentLink) {
+              const pHref = (parentLink.getAttribute('href') || '').trim();
+              const pPath = pHref.split('?')[0].replace(/\/+$/, '').toLowerCase();
+              const pText = (parentLink.textContent || '').trim().toLowerCase();
+              if (
+                parentLink.querySelector('time') ||
+                (usernameLower &&
+                  !pHref.includes('/status/') &&
+                  (pPath === `/${usernameLower}` || pText.includes(handleLower)))
+              ) {
+                continue;
+              }
+            }
+            let nested = false;
+            for (let j = 0; j < tier2Els.length; j += 1) {
+              if (tier2Els[j].contains(el)) {
+                nested = true;
+                break;
+              }
+            }
+            if (nested) continue;
+            const txt = (el.innerText || el.textContent || '').trim();
+            if (!txt) continue;
+            if (/^[@＠][A-Za-z0-9_]{1,30}$/.test(txt)) continue;
+            const txtLower = txt.toLowerCase();
+            if (usernameLower && (txtLower === usernameLower || txtLower === handleLower)) {
+              continue;
+            }
+            tier2Els.push(el);
+            tier2Parts.push(txt);
+          }
+          if (tier2Parts.length > 0) {
+            content = tier2Parts.join('\n').trim();
           }
         }
 
-        if (!match) continue;
-        const username = match[1];
-        const externalId = match[2];
-        if (!externalId || seen.has(externalId)) continue;
+        // Tier 3: [dir="auto"] outside header/name, time link, and action group
+        if (!content) {
+          const dirNodes = article.querySelectorAll('[dir="auto"]');
+          const candidates: string[] = [];
+          for (let i = 0; i < dirNodes.length; i += 1) {
+            const el = dirNodes[i] as HTMLElement;
+            if (el.closest('article') !== article) continue;
+            if (el.querySelector('time, [role="group"]')) continue;
+            if (
+              el.closest(
+                '[data-testid="User-Name"], [data-testid="UserName"], [data-testid="socialContext"], time, [role="group"], button'
+              )
+            ) {
+              continue;
+            }
+            const pLink = el.closest('a[href]');
+            if (pLink) {
+              const pHref = (pLink.getAttribute('href') || '').trim();
+              const pPath = pHref.split('?')[0].replace(/\/+$/, '').toLowerCase();
+              const pLen = (pLink.textContent || '').trim().length;
+              if (
+                pLink.querySelector('time') ||
+                (pHref.includes('/status/') && (pLen <= 25 || /\/analytics/i.test(pHref))) ||
+                (usernameLower && !pHref.includes('/status/') && pPath === `/${usernameLower}`)
+              ) {
+                continue;
+              }
+            }
 
-        const content = (textEl?.innerText || textEl?.textContent || '').trim();
+            // Skip display-name [dir="auto"] sitting inside a compact author header row next to @handle
+            let inCompactHandleHeader = false;
+            let hdr: HTMLElement | null = el.parentElement;
+            for (let depth = 0; depth < 2 && hdr && hdr !== article; depth += 1) {
+              const hdrTextLen = (hdr.textContent || '').trim().length;
+              if (hdrTextLen < 140) {
+                const hdrChildren = hdr.querySelectorAll('span, div, a');
+                for (let hc = 0; hc < hdrChildren.length; hc += 1) {
+                  const sib = hdrChildren[hc];
+                  if (el.contains(sib) || sib.contains(el)) continue;
+                  const sibTxt = (sib.textContent || '').trim();
+                  if (/^@[A-Za-z0-9_]{1,30}$/.test(sibTxt)) {
+                    inCompactHandleHeader = true;
+                    break;
+                  }
+                }
+              }
+              if (inCompactHandleHeader) break;
+              hdr = hdr.parentElement;
+            }
+            if (inCompactHandleHeader) continue;
+
+            const txt = (el.innerText || el.textContent || '').trim();
+            if (!txt || txt === '·' || txt === '•') continue;
+            if (/^[@＠][A-Za-z0-9_]{1,30}$/.test(txt)) continue;
+            if (
+              /^\d+(?:[.,]\d+)?\s*[KMBkmb]?(?:\s*(?:views?|tayangan|likes?|suka|replies|balasan|reposts?|retweets?|bookmarks?))?$/i.test(
+                txt
+              )
+            ) {
+              continue;
+            }
+            if (
+              /^\d+\s*(?:s|m|h|d|w|dtk|mnt|j|jam|hr|mgg)$/i.test(txt) ||
+              /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mei|Agu|Okt|Des)\s+\d{1,2}(?:,\s*\d{4})?$/i.test(
+                txt
+              ) ||
+              /^\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mei|Agu|Okt|Des)(?:\s+\d{4})?$/i.test(
+                txt
+              )
+            ) {
+              continue;
+            }
+            if (
+              /^(?:Ad|Promoted|Iklan|Dipromosikan|Show more|Tampilkan lebih banyak|Translate post|Terjemahkan postingan|Pinned|Disematkan|Replying to|Membalas)$/i.test(
+                txt
+              )
+            ) {
+              continue;
+            }
+            const txtLower = txt.toLowerCase();
+            if (usernameLower && (txtLower === usernameLower || txtLower === handleLower)) {
+              continue;
+            }
+            candidates.push(txt);
+          }
+
+          // Deduplicate contained blocks, keeping the longer outer blocks
+          const uniqueBlocks: string[] = [];
+          for (let i = 0; i < candidates.length; i += 1) {
+            const cand = candidates[i];
+            let covered = false;
+            for (let j = 0; j < candidates.length; j += 1) {
+              if (i !== j && candidates[j].length > cand.length && candidates[j].includes(cand)) {
+                covered = true;
+                break;
+              }
+            }
+            if (covered) continue;
+            let alreadyAdded = false;
+            for (let k = 0; k < uniqueBlocks.length; k += 1) {
+              if (uniqueBlocks[k] === cand) {
+                alreadyAdded = true;
+                break;
+              }
+            }
+            if (!alreadyAdded) {
+              uniqueBlocks.push(cand);
+            }
+          }
+
+          if (uniqueBlocks.length > 0) {
+            content = uniqueBlocks.join('\n').trim();
+          }
+        }
+
+        // Tier 4: article.innerText line-by-line fallback
+        if (!content) {
+          const rawLines = (article.innerText || article.textContent || '').split(/\r?\n/);
+          const nonEmptyLines: string[] = [];
+          for (let i = 0; i < rawLines.length; i += 1) {
+            const line = rawLines[i].trim();
+            if (line) nonEmptyLines.push(line);
+          }
+
+          const timeNode = article.querySelector('time');
+          const timeText = timeNode ? (timeNode.textContent || '').trim() : '';
+          const keptLines: string[] = [];
+
+          for (let i = 0; i < nonEmptyLines.length; i += 1) {
+            const line = nonEmptyLines[i];
+            if (/^@/.test(line)) continue;
+            if (line === '·' || line === '•') continue;
+            if (
+              /^\d+[smhdw]$/i.test(line) ||
+              /^\d+\s*(?:dtk|mnt|j|jam|hr|mgg)$/i.test(line) ||
+              (timeText && line === timeText && timeText.length <= 25) ||
+              /^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|Mei|Agu|Okt|Des)\s+\d{1,2}(?:,\s*\d{4})?$/i.test(
+                line
+              )
+            ) {
+              continue;
+            }
+            if (
+              /^\d+(?:[.,]\d+)?\s*[KMBkmb]?(?:\s*(?:views?|tayangan|likes?|suka|replies|balasan|reposts?|retweets?|bookmarks?))?$/i.test(
+                line
+              )
+            ) {
+              continue;
+            }
+            if (
+              /^(?:like|reply|repost|share|bookmark|quote|suka|balas|bagikan|ad|promoted|iklan|dipromosikan|show more|translate post)$/i.test(
+                line
+              )
+            ) {
+              continue;
+            }
+            if (
+              i + 1 < nonEmptyLines.length &&
+              /^@[A-Za-z0-9_]{1,30}$/.test(nonEmptyLines[i + 1]) &&
+              line.length <= 50
+            ) {
+              continue;
+            }
+            keptLines.push(line);
+          }
+
+          if (keptLines.length > 0) {
+            content = keptLines.join('\n').trim();
+          }
+        }
+
         if (!content || content.startsWith('RT @')) continue;
 
         const timeEl = article.querySelector('time[datetime]');
@@ -767,7 +1042,9 @@ async function extractSocialPostsFromDom(
         }
 
         const canonicalUrl = /x\.com|twitter\.com/i.test(origin)
-          ? `https://x.com/${username}/status/${externalId}`
+          ? username
+            ? `https://x.com/${username}/status/${externalId}`
+            : `https://x.com/i/web/status/${externalId}`
           : new URL(matchedHref, origin).toString();
 
         seen.add(externalId);
@@ -1058,6 +1335,7 @@ export async function scrapeSocial(
         const networkBuffer: NormalizedRawPost[] = [];
         const pendingResponseTasks = new Set<Promise<void>>();
         let matchedJsonResponsesCount = 0;
+        const matchedJsonPathnames: string[] = [];
         let networkExtractedCount = 0;
         let domFallbackCount = 0;
 
@@ -1069,6 +1347,20 @@ export async function scrapeSocial(
               const parsed = safeJsonParse(rawBody);
               if (!parsed) return;
               matchedJsonResponsesCount += 1;
+              let pathname = '';
+              try {
+                pathname = new URL(response.url()).pathname;
+              } catch {
+                pathname = response.url().split('?')[0] ?? '';
+              }
+              pathname = pathname.slice(0, 140);
+              if (
+                pathname &&
+                matchedJsonPathnames.length < 30 &&
+                !matchedJsonPathnames.includes(pathname)
+              ) {
+                matchedJsonPathnames.push(pathname);
+              }
               const extracted =
                 platform === 'x'
                   ? extractXPostsFromJson(parsed)
@@ -1099,9 +1391,7 @@ export async function scrapeSocial(
         if (platform === 'x') {
           try {
             await page
-              .locator(
-                'article[data-testid="tweet"], article[role="article"], [data-testid="emptyState"]'
-              )
+              .locator('article a[href*="/status/"], [data-testid="emptyState"]')
               .first()
               .waitFor({ state: 'attached', timeout: 10_000 });
           } catch {
@@ -1155,6 +1445,14 @@ export async function scrapeSocial(
             }
           }
 
+          const sampleJsonPaths =
+            platform === 'x' && round === 0 && netAdded === 0 && matchedJsonResponsesCount > 0
+              ? [
+                  ...matchedJsonPathnames.filter((p) => /search|timeline/i.test(p)),
+                  ...matchedJsonPathnames.filter((p) => !/search|timeline/i.test(p)),
+                ].slice(0, 3)
+              : [];
+
           const roundAdded = netAdded + domAdded;
           if (roundAdded > 0) {
             stagnantRounds = 0;
@@ -1162,6 +1460,16 @@ export async function scrapeSocial(
               `[${platform}] Round ${round}: +${roundAdded} post (network=${netAdded}, dom=${domAdded}, total=${collected.size}/${maxItems})`,
               'info'
             );
+            if (sampleJsonPaths.length > 0) {
+              log(
+                `[x] Diagnostik Network Round 0 (network=0 dari ${matchedJsonResponsesCount} response JSON): sample path=[${sampleJsonPaths.join(', ')}]`,
+                'info',
+                {
+                  jsonResponses: matchedJsonResponsesCount,
+                  sampleJsonPaths,
+                }
+              );
+            }
           } else {
             stagnantRounds += 1;
             if (platform === 'x' && round === 0) {
@@ -1181,12 +1489,18 @@ export async function scrapeSocial(
                   emptyStates: 0,
                 }));
 
+              const samplePathSuffix =
+                sampleJsonPaths.length > 0
+                  ? `, sample JSON path=[${sampleJsonPaths.join(', ')}]`
+                  : '';
+
               log(
-                `[x] Diagnostik Round 0 (0 post): article=${diag.articles}, tweetText=${diag.tweetTexts}, link /status/=${diag.statusLinks}, response JSON=${matchedJsonResponsesCount} (emptyState=${diag.emptyStates})`,
+                `[x] Diagnostik Round 0 (0 post): article=${diag.articles}, tweetText=${diag.tweetTexts}, link /status/=${diag.statusLinks}, response JSON=${matchedJsonResponsesCount} (emptyState=${diag.emptyStates})${samplePathSuffix}`,
                 'warn',
                 {
                   ...diag,
                   jsonResponses: matchedJsonResponsesCount,
+                  ...(sampleJsonPaths.length > 0 ? { sampleJsonPaths } : {}),
                 }
               );
             }

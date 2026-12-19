@@ -140,6 +140,7 @@ async function run(): Promise<void> {
   const { db, rawPosts, sqlite } = await import('../db/index.js');
   const { isBrowserBusy } = await import('../services/browserLock.js');
   const { resolveBrowserProfilePath } = await import('../config/paths.js');
+  const { scrapeRedditViaRss } = await import('../scrapers/reddit.js');
 
   const app = createApp();
   const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
@@ -230,19 +231,72 @@ async function run(): Promise<void> {
       return;
     }
 
-    // X search page (DOM Fallback only — no GraphQL API calls!)
+    // X empty GraphQL JSON response (tests Round 0 network=0 + matchedJsonResponsesCount > 0 diagnostic)
+    if (reqUrl.startsWith('/x/api/graphql/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ data: { search_by_raw_query: { search_timeline: { timeline: { instructions: [] } } } } }));
+      return;
+    }
+
+    // X search page (DOM Fallback WITHOUT data-testid="tweet", role="article", or data-testid="tweetText")
     if (reqUrl.startsWith('/x/search')) {
-      const tweetsHtml = Array.from({ length: 5 }, (_, idx) => {
-        const n = idx + 1;
-        return `
-        <article data-testid="tweet" role="article">
-          <a href="/founder_id_${n}/status/18691000000000000${n}">
-            <time datetime="2026-12-19T0${n}:00:00.000Z">2h</time>
-          </a>
-          <div data-testid="tweetText">Keluhan X #${n}: Susah banget cari aplikasi pembukuan kasir UMKM yang bisa jalan 100% offline tanpa langganan mahal.</div>
-          <button data-testid="like" aria-label="${n * 7} Likes">${n * 7}</button>
-        </article>`;
-      }).join('\n');
+      const tweetsHtml = [
+        // #1: Tier 2 (div[lang]) with author handle in span[lang] inside profile link
+        `<article>
+          <div>
+            <a href="/founder_id_1"><span lang="id">@founder_id_1</span></a>
+            <a href="/founder_id_1/status/186910000000000001"><time datetime="2026-12-19T01:00:00.000Z">1h</time></a>
+          </div>
+          <div lang="id">Keluhan X #1: Susah banget cari aplikasi pembukuan kasir UMKM yang bisa jalan 100% offline tanpa langganan mahal.</div>
+          <button data-testid="like" aria-label="7 Likes">7</button>
+        </article>`,
+        // #2: Tier 2 (span[lang]) without data-testid="tweetText"
+        `<article>
+          <div>
+            <a href="/founder_id_2"><span>Founder 2</span></a>
+            <a href="/founder_id_2/status/186910000000000002"><time datetime="2026-12-19T02:00:00.000Z">2h</time></a>
+          </div>
+          <div><span lang="id">Keluhan X #2: Aplikasi stok barang di HP sering crash waktu scan barcode saat koneksi lambat.</span></div>
+          <button data-testid="like" aria-label="14 Likes">14</button>
+        </article>`,
+        // #3: Tier 3 ([dir="auto"] outside compact author header, time, and [role="group"])
+        `<article>
+          <div>
+            <div dir="auto">Founder Tiga</div>
+            <div dir="auto">@founder_id_3</div>
+            <span>·</span>
+            <a href="/founder_id_3/status/186910000000000003"><time datetime="2026-12-19T03:00:00.000Z">3h</time></a>
+          </div>
+          <div dir="auto">Keluhan X #3: Butuh aplikasi pengingat jatuh tempo tagihan klien untuk freelancer tanpa biaya bulanan.</div>
+          <div role="group"><div dir="auto">21</div><div dir="auto">1.2K</div></div>
+        </article>`,
+        // #4: Tier 4 (article.innerText line cleanup: no data-testid, no [lang], no [dir="auto"])
+        `<article>
+          <div>
+            <div>Founder Empat</div>
+            <div>@founder_id_4</div>
+            <div>·</div>
+            <a href="/founder_id_4/status/186910000000000004"><time datetime="2026-12-19T04:00:00.000Z">4h</time></a>
+          </div>
+          <p>Keluhan X #4: Catatan hutang piutang pelanggan warung masih manual di buku tulis dan sering hilang.</p>
+          <div>28</div>
+        </article>`,
+        // #5: Tier 3 ([dir="auto"] with analytics sub-link)
+        `<article>
+          <div data-testid="User-Name"><div dir="auto">Founder Lima</div><div dir="auto">@founder_id_5</div></div>
+          <a href="/founder_id_5/status/186910000000000005"><time datetime="2026-12-19T05:00:00.000Z">5h</time></a>
+          <div dir="auto">Keluhan X #5: Susah rekap jadwal shift karyawan kedai kopi kecil dari HP.</div>
+          <a href="/founder_id_5/status/186910000000000005/analytics"><span dir="auto">350</span></a>
+        </article>`,
+        // Non-tweet article without /status/ link (must be ignored)
+        `<article><h2>Trends for you</h2><div dir="auto">Topik hangat hari ini</div></article>`,
+        // Promoted Ad article (must be ignored)
+        `<article>
+          <span>Ad</span>
+          <a href="/promo_brand/status/999999999999"><time datetime="2026-12-19T06:00:00.000Z">1h</time></a>
+          <div dir="auto">Promo diskon besar besaran klik di sini!</div>
+        </article>`,
+      ].join('\n');
 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html>
@@ -250,8 +304,35 @@ async function run(): Promise<void> {
   <body data-social-authenticated="true">
     <nav><button data-testid="SideNav_AccountSwitcher_Button">Account</button></nav>
     <main data-testid="primaryColumn">${tweetsHtml}</main>
+    <script>
+      fetch('/x/api/graphql/abc123/SearchTimelineEmpty?variables=%7B%7D').catch(() => {});
+    </script>
   </body>
 </html>`);
+      return;
+    }
+
+    // Reddit RSS mock: combined /r/a+b+c+d/search.rss returns 404, single-sub /r/<a>/search.rss returns Atom XML
+    if (reqUrl.startsWith('/reddit-rss/r/')) {
+      const m = reqUrl.match(/^\/reddit-rss\/r\/([^/]+)\/search\.rss/i);
+      const targetSub = m?.[1] ?? '';
+      if (targetSub.includes('+')) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Not Found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/atom+xml; charset=utf-8' });
+      res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>t3_rss${targetSub}1</id>
+    <title>Keluhan RSS di r/${targetSub}</title>
+    <link href="https://www.reddit.com/r/${targetSub}/comments/rss${targetSub}1/keluhan/" />
+    <published>2026-12-19T08:00:00+00:00</published>
+    <category term="${targetSub}" />
+    <content type="html">&lt;!-- SC_OFF --&gt;&lt;p&gt;Butuh aplikasi ringan untuk ${targetSub}.&lt;/p&gt;&lt;!-- SC_ON --&gt;</content>
+  </entry>
+</feed>`);
       return;
     }
 
@@ -278,9 +359,11 @@ async function run(): Promise<void> {
         profiles: {
           threads: { path: string };
           x: { path: string };
+          reddit: { exists: boolean; initialized: boolean; path: string };
         };
         threads: { exists: boolean; initialized: boolean; path: string };
         x: { exists: boolean; initialized: boolean; path: string };
+        reddit: { exists: boolean; initialized: boolean; path: string };
         browserLock: { locked: boolean };
       };
       assert.equal(body.maxItemsCap, 50, 'Expected maxItemsCap=50');
@@ -292,6 +375,10 @@ async function run(): Promise<void> {
       assert.equal(body.x.initialized, false, 'Expected x.initialized=false initially');
       assert.equal(body.x.path, 'browser-profile/x', 'Expected safe relative x profile path');
       assert.equal(body.profiles.x.path, 'browser-profile/x');
+      assert.equal(body.reddit.exists, false, 'Expected reddit.exists=false initially');
+      assert.equal(body.reddit.initialized, false, 'Expected reddit.initialized=false initially');
+      assert.equal(body.reddit.path, 'browser-profile/reddit', 'Expected safe relative reddit profile path');
+      assert.equal(body.profiles.reddit.path, 'browser-profile/reddit');
       assert.equal(body.browserLock.locked, false, 'Expected browserLock.locked=false');
       assert.equal(
         fs.existsSync(resolveBrowserProfilePath('threads')),
@@ -302,6 +389,11 @@ async function run(): Promise<void> {
         fs.existsSync(resolveBrowserProfilePath('x')),
         false,
         'GET /api/social/status must not create x profile folder'
+      );
+      assert.equal(
+        fs.existsSync(resolveBrowserProfilePath('reddit')),
+        false,
+        'GET /api/social/status must not create reddit profile folder'
       );
       console.log('[smoke:phase5] PASS: GET /api/social/status initial state & non-mutating check verified');
     }
@@ -490,6 +582,7 @@ async function run(): Promise<void> {
         `login:social --platform=x failed (code=${loginX.status}): ${loginX.stderr}`
       );
 
+      const xStartTime = Date.now();
       const runXRes = await fetch(`${baseUrl}/api/jobs/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -503,14 +596,27 @@ async function run(): Promise<void> {
       assert.equal(runXRes.status, 202);
       const runXJson = (await runXRes.json()) as { jobId: number };
       const sseX = await waitForJobViaSse(baseUrl, runXJson.jobId, 30_000);
+      const xElapsedMs = Date.now() - xStartTime;
       assert.equal(
         sseX.terminalStatus.status,
         'completed',
         `Expected X DOM fallback scrape to complete, got error: ${sseX.terminalStatus.error}`
       );
-      assert.equal(sseX.terminalStatus.items_found, 5, 'Expected 5 tweets extracted via DOM fallback');
+      assert.equal(
+        sseX.terminalStatus.items_found,
+        5,
+        'Expected 5 tweets extracted via attribute-less X DOM fallback (without data-testid="tweet" / "tweetText")'
+      );
       assert.equal(sseX.terminalStatus.inserted_count, 5, 'Expected 5 new X posts inserted');
       assert.equal(isBrowserBusy(), false, 'browserLock must be released after X run');
+
+      const diagNetLog = sseX.logs.find((l) =>
+        (l.message ?? '').includes('SearchTimelineEmpty')
+      );
+      assert.ok(
+        diagNetLog,
+        'Expected Round 0 network diagnostic log to include intercepted JSON pathname SearchTimelineEmpty'
+      );
 
       const xRows = db
         .select()
@@ -518,8 +624,51 @@ async function run(): Promise<void> {
         .all()
         .filter((r) => r.source === 'x');
       assert.equal(xRows.length, 5, 'Expected 5 X rows in SQLite raw_posts');
-      assert.ok(xRows[0].url.includes('/status/'), `Expected /status/ URL, got ${xRows[0].url}`);
-      console.log('[smoke:phase5] PASS: login:social --platform=x & X clean DOM fallback verified');
+      for (const row of xRows) {
+        assert.ok(row.url.includes('/status/'), `Expected /status/ URL, got ${row.url}`);
+        assert.ok(
+          row.content.startsWith('Keluhan X #'),
+          `Expected clean tweet text without handle/header noise, got: "${row.content}"`
+        );
+        assert.ok(
+          !row.content.includes('@founder_id_'),
+          `Tweet content must not include handle line: "${row.content}"`
+        );
+      }
+      console.log(
+        `[smoke:phase5] PASS: login:social --platform=x & attribute-less X DOM fallback (Tiers 2/3/4, 0 data-testid, ${xElapsedMs}ms) + JSON pathname diagnostic verified`
+      );
+    }
+
+    // 6b. Reddit multi-subreddit .rss 404 split fallback (max 3 first subreddits, 1.5s delay)
+    {
+      const splitStart = Date.now();
+      const rssPosts = await scrapeRedditViaRss({
+        subreddits: ['indonesia', 'androidapps', 'apps', 'saas'],
+        searchQuery: 'kasir',
+        sort: 'new',
+        timeFilter: 'year',
+        pageLimit: 25,
+        maxPages: 1,
+        maxItems: 10,
+        userAgent: 'athena-smoke-test',
+        baseUrl: `${mockBase}/reddit-rss`,
+        targetDesc: 'r/indonesia+androidapps+apps+saas',
+        log: () => {},
+      });
+      const splitElapsedMs = Date.now() - splitStart;
+      assert.equal(rssPosts.length, 3, `Expected 3 posts from first 3 split subreddits, got ${rssPosts.length}`);
+      assert.ok(
+        splitElapsedMs >= 2900,
+        `Expected >= 3000ms total delay for 3 split subreddits (2 x 1500ms), got ${splitElapsedMs}ms`
+      );
+      assert.ok(rssPosts.some((p) => p.content.includes('[r/indonesia]')));
+      assert.ok(rssPosts.some((p) => p.content.includes('[r/androidapps]')));
+      assert.ok(rssPosts.some((p) => p.content.includes('[r/apps]')));
+      assert.ok(!rssPosts.some((p) => p.content.includes('[r/saas]')), 'Should cap split to first 3 subreddits');
+      console.log(
+        `[smoke:phase5] PASS: Reddit multi-subreddit .rss 404 split fallback verified (3/4 subs, ${splitElapsedMs}ms)`
+      );
     }
 
     // 7. Frontend UI E2E Verification (Scrape & Console + Raw Posts)
@@ -559,6 +708,13 @@ async function run(): Promise<void> {
         // Switch to X (Twitter)
         await page.getByRole('button', { name: 'X (Twitter)', exact: true }).click();
         await page.getByLabel(/Keyword Keluhan \(X\)/).waitFor({ state: 'visible' });
+
+        // Switch to Reddit and verify optional Reddit session status card
+        await page.getByRole('button', { name: 'Reddit (.json)', exact: true }).click();
+        const redditCard = page.getByTestId('social-status-reddit');
+        await redditCard.getByText('Sesi Reddit (Opsional, untuk atasi 403/VPN)').waitFor({ state: 'visible' });
+        await redditCard.getByText('Belum Login').waitFor({ state: 'visible' });
+        await redditCard.getByRole('button', { name: 'Copy' }).waitFor({ state: 'visible' });
 
         // Switch to Raw Posts and filter by Threads and X
         await page.getByRole('tab', { name: /Raw Posts/ }).click();
