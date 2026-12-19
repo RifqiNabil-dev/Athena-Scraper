@@ -19,8 +19,12 @@ export function ensureDataDirs(): void {
   fs.mkdirSync(paths.browserProfileDir, { recursive: true });
 }
 
+export function resolveBrowserProfilePath(platform: BrowserPlatform): string {
+  return path.join(paths.browserProfileDir, platform);
+}
+
 export function getBrowserProfilePath(platform: BrowserPlatform): string {
-  const profileDir = path.join(paths.browserProfileDir, platform);
+  const profileDir = resolveBrowserProfilePath(platform);
   fs.mkdirSync(profileDir, { recursive: true });
   return profileDir;
 }

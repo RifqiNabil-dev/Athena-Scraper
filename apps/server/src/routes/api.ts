@@ -1,8 +1,18 @@
 import { Router, type Response } from 'express';
-import { and, count, desc, eq, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import { env } from '../config/env.js';
-import { appIdeas, db, painPoints, rawPosts, scrapeJobs, sqlite } from '../db/index.js';
+import {
+  appIdeas,
+  db,
+  painPoints,
+  rawPosts,
+  scrapeJobs,
+  sqlite,
+  type AppIdea,
+  type PainPoint,
+  type RawPost,
+} from '../db/index.js';
 import { buildRedditSearchQuery, parseSubreddits } from '../scrapers/reddit.js';
 import {
   getGlobalLogs,
@@ -13,8 +23,10 @@ import {
   type JobStatusPayload,
   type RunJobInput,
 } from '../services/jobRunner.js';
+import { analyzeRouter } from './analyze.js';
 
 export const apiRouter = Router();
+apiRouter.use('/analyze', analyzeRouter);
 
 const jobsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -128,7 +140,105 @@ const postsQuerySchema = z.object({
     .enum(['true', 'false', '1', '0'])
     .transform((v) => v === 'true' || v === '1')
     .optional(),
+  search: z.string().trim().max(200).optional(),
 });
+
+function parseSourcePostIds(rawJson: string): number[] {
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<number>();
+    const ids: number[] = [];
+    for (const item of parsed) {
+      const num = Number(item);
+      if (Number.isInteger(num) && num > 0 && !seen.has(num)) {
+        seen.add(num);
+        ids.push(num);
+      }
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+function chunkIds(ids: number[], size = 200): number[][] {
+  const chunks: number[][] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    chunks.push(ids.slice(i, i + size));
+  }
+  return chunks;
+}
+
+interface EnrichedAppIdea extends AppIdea {
+  source_post_ids: number[];
+  categories: string[];
+}
+
+function enrichIdeasWithCategories(ideas: AppIdea[]): EnrichedAppIdea[] {
+  if (ideas.length === 0) return [];
+
+  const parsedIdsMap = new Map<number, number[]>();
+  const allPostIds = new Set<number>();
+
+  for (const idea of ideas) {
+    const ids = parseSourcePostIds(idea.source_post_ids_json);
+    parsedIdsMap.set(idea.id, ids);
+    for (const id of ids) {
+      allPostIds.add(id);
+    }
+  }
+
+  const painPointsByPostId = new Map<number, PainPoint[]>();
+  for (const chunk of chunkIds(Array.from(allPostIds), 200)) {
+    const rows = db
+      .select()
+      .from(painPoints)
+      .where(inArray(painPoints.raw_post_id, chunk))
+      .all();
+
+    for (const row of rows) {
+      let list = painPointsByPostId.get(row.raw_post_id);
+      if (!list) {
+        list = [];
+        painPointsByPostId.set(row.raw_post_id, list);
+      }
+      list.push(row);
+    }
+  }
+
+  return ideas.map((idea) => {
+    const sourcePostIds = parsedIdsMap.get(idea.id) ?? [];
+    const categorySet = new Set<string>();
+    for (const postId of sourcePostIds) {
+      const matched = painPointsByPostId.get(postId) ?? [];
+      for (const pp of matched) {
+        const normalized = pp.category.trim().toLowerCase();
+        if (normalized) {
+          categorySet.add(normalized);
+        }
+      }
+    }
+
+    return {
+      ...idea,
+      source_post_ids: sourcePostIds,
+      categories: Array.from(categorySet).sort((a, b) => a.localeCompare(b)),
+    };
+  });
+}
+
+function getDistinctPainPointCategories(): string[] {
+  const rows = sqlite
+    .prepare(
+      `SELECT DISTINCT LOWER(TRIM(category)) AS category
+       FROM pain_points
+       WHERE TRIM(category) != ''
+       ORDER BY category ASC`
+    )
+    .all() as Array<{ category: string }>;
+  return rows.map((row) => row.category).filter(Boolean);
+}
 
 apiRouter.get('/health', (_req, res, next) => {
   try {
@@ -416,7 +526,7 @@ apiRouter.get('/ideas', (req, res, next) => {
     const { limit, status } = parsed.data;
     const whereClause = status ? eq(appIdeas.status, status) : undefined;
 
-    const data = db
+    const rows = db
       .select()
       .from(appIdeas)
       .where(whereClause)
@@ -424,11 +534,92 @@ apiRouter.get('/ideas', (req, res, next) => {
       .limit(limit)
       .all();
 
+    const data = enrichIdeasWithCategories(rows);
+    const categories = getDistinctPainPointCategories();
+
     const [totalRow] = db.select({ value: count() }).from(appIdeas).where(whereClause).all();
 
     res.status(200).json({
       data,
       total: totalRow?.value ?? 0,
+      categories,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+apiRouter.get('/ideas/:id', (req, res, next) => {
+  try {
+    const parsedParams = ideaIdParamSchema.safeParse(req.params);
+    if (!parsedParams.success) {
+      res.status(400).json({ error: 'Invalid idea ID', details: parsedParams.error.flatten() });
+      return;
+    }
+
+    const { id } = parsedParams.data;
+    const idea = db.select().from(appIdeas).where(eq(appIdeas.id, id)).get();
+    if (!idea) {
+      res.status(404).json({ error: 'App idea not found' });
+      return;
+    }
+
+    const sourcePostIds = parseSourcePostIds(idea.source_post_ids_json);
+
+    const postsById = new Map<number, RawPost>();
+    const painPointsByPostId = new Map<number, PainPoint[]>();
+    const matchedPainPoints: PainPoint[] = [];
+
+    for (const chunk of chunkIds(sourcePostIds, 200)) {
+      const postRows = db
+        .select()
+        .from(rawPosts)
+        .where(inArray(rawPosts.id, chunk))
+        .all();
+      for (const row of postRows) {
+        postsById.set(row.id, row);
+      }
+
+      const ppRows = db
+        .select()
+        .from(painPoints)
+        .where(inArray(painPoints.raw_post_id, chunk))
+        .all();
+      for (const pp of ppRows) {
+        matchedPainPoints.push(pp);
+        let list = painPointsByPostId.get(pp.raw_post_id);
+        if (!list) {
+          list = [];
+          painPointsByPostId.set(pp.raw_post_id, list);
+        }
+        list.push(pp);
+      }
+    }
+
+    const categorySet = new Set<string>();
+    for (const pp of matchedPainPoints) {
+      const normalized = pp.category.trim().toLowerCase();
+      if (normalized) {
+        categorySet.add(normalized);
+      }
+    }
+
+    const sourcePosts = sourcePostIds
+      .map((postId) => postsById.get(postId))
+      .filter((row): row is RawPost => Boolean(row))
+      .map((post) => ({
+        ...post,
+        pain_points: painPointsByPostId.get(post.id) ?? [],
+      }));
+
+    res.status(200).json({
+      data: {
+        ...idea,
+        source_post_ids: sourcePostIds,
+        categories: Array.from(categorySet).sort((a, b) => a.localeCompare(b)),
+        pain_points: matchedPainPoints,
+        source_posts: sourcePosts,
+      },
     });
   } catch (err) {
     next(err);
@@ -464,7 +655,8 @@ apiRouter.patch('/ideas/:id', (req, res, next) => {
       return;
     }
 
-    res.status(200).json({ data: updated });
+    const [enriched] = enrichIdeasWithCategories([updated]);
+    res.status(200).json({ data: enriched ?? updated });
   } catch (err) {
     next(err);
   }
@@ -478,10 +670,17 @@ apiRouter.get('/posts', (req, res, next) => {
       return;
     }
 
-    const { limit, offset, source, is_analyzed } = parsed.data;
+    const { limit, offset, source, is_analyzed, search } = parsed.data;
     const conditions: SQL[] = [];
     if (source) conditions.push(eq(rawPosts.source, source));
     if (is_analyzed !== undefined) conditions.push(eq(rawPosts.is_analyzed, is_analyzed));
+    if (search) {
+      const escaped = search.replace(/[\\%_]/g, '\\$&');
+      const pattern = `%${escaped}%`;
+      conditions.push(
+        sql`(${rawPosts.content} LIKE ${pattern} ESCAPE '\\' OR ${rawPosts.external_id} LIKE ${pattern} ESCAPE '\\' OR ${rawPosts.url} LIKE ${pattern} ESCAPE '\\')`
+      );
+    }
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
     const data = db

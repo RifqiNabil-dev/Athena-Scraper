@@ -40,7 +40,7 @@ export interface JobLogEntry {
 
 export interface JobStatusPayload {
   jobId: number;
-  source: ScrapeSource;
+  source: ScrapeSource | 'gemini' | string;
   status: 'running' | 'completed' | 'failed';
   items_found: number;
   inserted_count?: number;

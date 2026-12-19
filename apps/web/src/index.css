@@ -10,3 +10,53 @@ body {
   background-color: #1C1C22;
   color: #F2EFE9;
 }
+
+::selection {
+  background-color: #F4D35E;
+  color: #141418;
+}
+
+/* Native <dialog> modal scroll containment (Modern Web Guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background-color: rgba(11, 11, 15, 0.82);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Native <details> summary marker reset */
+summary {
+  list-style: none;
+}
+
+summary::-webkit-details-marker {
+  display: none;
+}
+
+/* Eye-friendly dark scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #262630 #15151A;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #15151A;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #262630;
+  border: 2px solid #0B0B0F;
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #353543;
+}

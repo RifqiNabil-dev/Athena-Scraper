@@ -8,7 +8,10 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "smoke:phase2": "tsx src/scripts/smokePhase2.ts"
+    "login:gemini": "tsx src/scripts/loginGemini.ts",
+    "smoke:phase2": "tsx src/scripts/smokePhase2.ts",
+    "smoke:phase3": "tsx src/scripts/smokePhase3.ts",
+    "smoke:phase4": "tsx src/scripts/smokePhase4.ts"
   },
   "dependencies": {
     "better-sqlite3": "^11.8.1",
@@ -17,6 +20,7 @@
     "drizzle-orm": "^0.39.3",
     "express": "^4.21.2",
     "google-play-scraper": "^10.1.4",
+    "playwright": "^1.66.1",
     "zod": "^3.24.2"
   },
   "devDependencies": {
