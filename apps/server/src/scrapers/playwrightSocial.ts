@@ -1,9 +1,10 @@
 import fs from 'node:fs';
-import { chromium, type BrowserContext, type Page, type Response } from 'playwright';
+import type { BrowserContext, Page, Response } from 'playwright';
 import { env } from '../config/env.js';
 import { getBrowserProfilePath, resolveBrowserProfilePath } from '../config/paths.js';
 import { withBrowserLock } from '../services/browserLock.js';
 import { withNetworkRetry } from '../utils/networkRetry.js';
+import { launchStealthPersistentContext } from '../utils/playwrightLaunch.js';
 import {
   DEFAULT_EARLY_STOP_DUPLICATES,
   type NormalizedRawPost,
@@ -121,31 +122,14 @@ function randomIntInclusive(min: number, max: number): number {
   return Math.floor(Math.random() * (safeMax - safeMin + 1)) + safeMin;
 }
 
-function buildChromiumArgs(): string[] {
-  const args = [
-    '--disable-blink-features=AutomationControlled',
-    '--no-default-browser-check',
-    '--no-first-run',
-    '--disable-dev-shm-usage',
-  ];
-
-  if (process.env.PLAYWRIGHT_NO_SANDBOX === 'true') {
-    args.push('--no-sandbox', '--disable-setuid-sandbox');
-  }
-
-  return args;
-}
-
 async function launchSocialContext(
   platform: SocialLoginPlatform,
   headless: boolean
 ): Promise<{ context: BrowserContext; profileDir: string }> {
   const profileDir = getBrowserProfilePath(platform);
-  const context = await chromium.launchPersistentContext(profileDir, {
+  const context = await launchStealthPersistentContext(profileDir, {
     headless,
     viewport: { width: 1280, height: 850 },
-    args: buildChromiumArgs(),
-    ignoreDefaultArgs: ['--enable-automation'],
   });
   return { context, profileDir };
 }
@@ -1484,6 +1468,7 @@ export async function scrapeSocial(
         };
 
         let stagnantRounds = 0;
+        let didReloadOnTransientXError = false;
         for (let round = 0; round <= maxScrollRounds; round += 1) {
           if (pendingResponseTasks.size > 0) {
             await Promise.race([
@@ -1594,21 +1579,35 @@ export async function scrapeSocial(
             }
           } else {
             stagnantRounds += 1;
-            if (platform === 'x' && round === 0) {
+            if (platform === 'x' && round === 0 && collected.size === 0 && roundSkipped === 0) {
               const diag = await page
-                .evaluate(() => ({
-                  articles: document.querySelectorAll(
-                    'article[data-testid="tweet"], article[role="article"], article'
-                  ).length,
-                  tweetTexts: document.querySelectorAll('[data-testid="tweetText"]').length,
-                  statusLinks: document.querySelectorAll('a[href*="/status/"]').length,
-                  emptyStates: document.querySelectorAll('[data-testid="emptyState"]').length,
-                }))
+                .evaluate(() => {
+                  const rawBody = document.body
+                    ? document.body.innerText || document.body.textContent || ''
+                    : '';
+                  const compactBody = rawBody.replace(/\s+/g, ' ').trim();
+                  return {
+                    articles: document.querySelectorAll(
+                      'article[data-testid="tweet"], article[role="article"], article'
+                    ).length,
+                    tweetTexts: document.querySelectorAll('[data-testid="tweetText"]').length,
+                    statusLinks: document.querySelectorAll('a[href*="/status/"]').length,
+                    emptyStates: document.querySelectorAll('[data-testid="emptyState"]').length,
+                    url: window.location.href,
+                    title: (document.title || '').replace(/\s+/g, ' ').trim(),
+                    bodySnippet: compactBody.slice(0, 180),
+                    bodyProbe: compactBody.slice(0, 600),
+                  };
+                })
                 .catch(() => ({
                   articles: 0,
                   tweetTexts: 0,
                   statusLinks: 0,
                   emptyStates: 0,
+                  url: activePage.url(),
+                  title: '',
+                  bodySnippet: '',
+                  bodyProbe: '',
                 }));
 
               const samplePathSuffix =
@@ -1616,13 +1615,98 @@ export async function scrapeSocial(
                   ? `, sample JSON path=[${sampleJsonPaths.join(', ')}]`
                   : '';
 
+              const isBlankXPage = diag.articles === 0 && matchedJsonResponsesCount === 0;
+              const blankPageSuffix = isBlankXPage
+                ? `, url="${diag.url}", title="${diag.title || '(empty)'}", body="${diag.bodySnippet || '(empty)'}"`
+                : '';
+
               log(
-                `[x] Diagnostik Round 0 (0 post): article=${diag.articles}, tweetText=${diag.tweetTexts}, link /status/=${diag.statusLinks}, response JSON=${matchedJsonResponsesCount} (emptyState=${diag.emptyStates})${samplePathSuffix}`,
+                `[x] Diagnostik Round 0 (0 post): article=${diag.articles}, tweetText=${diag.tweetTexts}, link /status/=${diag.statusLinks}, response JSON=${matchedJsonResponsesCount} (emptyState=${diag.emptyStates})${samplePathSuffix}${blankPageSuffix}`,
+                'warn',
+                {
+                  articles: diag.articles,
+                  tweetTexts: diag.tweetTexts,
+                  statusLinks: diag.statusLinks,
+                  emptyStates: diag.emptyStates,
+                  jsonResponses: matchedJsonResponsesCount,
+                  ...(sampleJsonPaths.length > 0 ? { sampleJsonPaths } : {}),
+                  ...(isBlankXPage
+                    ? {
+                        url: diag.url,
+                        title: diag.title,
+                        bodySnippet: diag.bodySnippet,
+                      }
+                    : {}),
+                }
+              );
+
+              if (
+                !didReloadOnTransientXError &&
+                diag.articles === 0 &&
+                /something went wrong|try reloading|coba muat ulang|terjadi kesalahan/i.test(
+                  diag.bodyProbe || diag.bodySnippet
+                )
+              ) {
+                didReloadOnTransientXError = true;
+                log(
+                  '[x] Terdeteksi pesan error sementara di X pada Round 0 tanpa artikel tweet. Melakukan 1x reload halaman dan menunggu ulang elemen tweet hingga 8 detik...',
+                  'warn'
+                );
+                await page.reload({ waitUntil: 'domcontentloaded' });
+                const reloadAuthState = await detectAuthState(context, page, platform);
+                if (reloadAuthState === 'unauthenticated') {
+                  throw new SocialNotLoggedInError(platform);
+                }
+                try {
+                  await page
+                    .locator(
+                      'article a[href*="/status/"], article[data-testid="tweet"], [data-testid="emptyState"]'
+                    )
+                    .first()
+                    .waitFor({ state: 'attached', timeout: 8_000 });
+                } catch {
+                  log(
+                    '[x] Elemen tweet masih belum muncul setelah 1x reload dan menunggu 8 detik.',
+                    'warn'
+                  );
+                }
+                stagnantRounds = 0;
+                round -= 1;
+                continue;
+              }
+            } else if (
+              platform === 'threads' &&
+              round === 0 &&
+              collected.size === 0 &&
+              roundSkipped === 0 &&
+              matchedJsonResponsesCount === 0
+            ) {
+              const diag = await page
+                .evaluate(() => {
+                  const rawBody = document.body
+                    ? document.body.innerText || document.body.textContent || ''
+                    : '';
+                  const compactBody = rawBody.replace(/\s+/g, ' ').trim();
+                  return {
+                    postLinks: document.querySelectorAll('a[href*="/post/"], a[href*="/t/"]').length,
+                    url: window.location.href,
+                    title: (document.title || '').replace(/\s+/g, ' ').trim(),
+                    bodySnippet: compactBody.slice(0, 180),
+                  };
+                })
+                .catch(() => ({
+                  postLinks: 0,
+                  url: activePage.url(),
+                  title: '',
+                  bodySnippet: '',
+                }));
+
+              log(
+                `[threads] Diagnostik Round 0 (0 post, response JSON=0): postLinks=${diag.postLinks}, url="${diag.url}", title="${diag.title || '(empty)'}", body="${diag.bodySnippet || '(empty)'}"`,
                 'warn',
                 {
                   ...diag,
                   jsonResponses: matchedJsonResponsesCount,
-                  ...(sampleJsonPaths.length > 0 ? { sampleJsonPaths } : {}),
                 }
               );
             }

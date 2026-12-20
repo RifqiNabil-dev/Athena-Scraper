@@ -142,6 +142,7 @@ async function run(): Promise<void> {
   const { isBrowserBusy } = await import('../services/browserLock.js');
   const { resolveBrowserProfilePath } = await import('../config/paths.js');
   const { scrapeRedditViaRss } = await import('../scrapers/reddit.js');
+  const { launchStealthPersistentContext } = await import('../utils/playwrightLaunch.js');
 
   const app = createApp();
   const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
@@ -154,6 +155,7 @@ async function run(): Promise<void> {
 
   // Local mock server for Threads & X (login, unauth redirect, GraphQL network interception, DOM fallback)
   let threadsAuthMode: 'unauthenticated' | 'authenticated' = 'unauthenticated';
+  let xTransientReloadHits = 0;
   const mockSocialServer = http.createServer((req, res) => {
     const reqUrl = req.url ?? '/';
 
@@ -241,6 +243,41 @@ async function run(): Promise<void> {
 
     // X search page (DOM Fallback WITHOUT data-testid="tweet", role="article", or data-testid="tweetText")
     if (reqUrl.startsWith('/x/search')) {
+      if (reqUrl.includes('transient_x_reload')) {
+        xTransientReloadHits += 1;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (xTransientReloadHits === 1) {
+          res.end(`<!doctype html>
+<html>
+  <head><title>X Transient Error</title></head>
+  <body data-social-authenticated="true">
+    <nav><button data-testid="SideNav_AccountSwitcher_Button">Account</button></nav>
+    <main data-testid="primaryColumn">
+      <div>Something went wrong. Try reloading.</div>
+    </main>
+  </body>
+</html>`);
+          return;
+        }
+        res.end(`<!doctype html>
+<html>
+  <head><title>X Search Results</title></head>
+  <body data-social-authenticated="true">
+    <nav><button data-testid="SideNav_AccountSwitcher_Button">Account</button></nav>
+    <main data-testid="primaryColumn">
+      <article>
+        <div>
+          <a href="/x_reload_ok"><span lang="id">@x_reload_ok</span></a>
+          <a href="/x_reload_ok/status/199900000000000001"><time datetime="2026-12-20T01:00:00.000Z">1m</time></a>
+        </div>
+        <div lang="id">Keluhan X Setelah Reload: Aplikasi invoice UMKM belum mendukung export PDF offline.</div>
+      </article>
+    </main>
+  </body>
+</html>`);
+        return;
+      }
+
       if (reqUrl.includes('gali_next_x')) {
         const wave0Html = Array.from({ length: 8 }, (_, idx) => {
           const n = idx + 1;
@@ -398,6 +435,52 @@ async function run(): Promise<void> {
   process.env.X_BASE_URL = `${mockBase}/x`;
 
   try {
+    // 0. Verify launchStealthPersistentContext(..., { headless: true }) anti-headless fingerprint
+    {
+      const stealthProfileDir = path.join(smokeDir, 'tmp-stealth-verify');
+      let stealthCtx = null as Awaited<ReturnType<typeof launchStealthPersistentContext>> | null;
+      try {
+        stealthCtx = await launchStealthPersistentContext(stealthProfileDir, {
+          headless: true,
+        });
+        const stealthPage = stealthCtx.pages()[0] ?? (await stealthCtx.newPage());
+        await stealthPage.goto(`${mockBase}/x-login`, { waitUntil: 'domcontentloaded' });
+        const fp = await stealthPage.evaluate(() => ({
+          webdriver: navigator.webdriver,
+          isWebdriverUndefined: navigator.webdriver === undefined,
+          userAgent: navigator.userAgent,
+          languages: Array.from(navigator.languages || []),
+        }));
+        assert.equal(
+          fp.isWebdriverUndefined,
+          true,
+          `Expected navigator.webdriver === undefined in headless stealth context, got ${String(fp.webdriver)}`
+        );
+        assert.equal(
+          fp.userAgent.includes('HeadlessChrome'),
+          false,
+          `Expected headless User-Agent without HeadlessChrome, got "${fp.userAgent}"`
+        );
+        assert.ok(
+          /Chrome\/\d+\./.test(fp.userAgent),
+          `Expected standard desktop Chrome User-Agent, got "${fp.userAgent}"`
+        );
+        assert.deepEqual(
+          fp.languages,
+          ['id-ID', 'id', 'en-US', 'en'],
+          `Expected normalized navigator.languages, got ${JSON.stringify(fp.languages)}`
+        );
+        console.log(
+          `[smoke:phase5] PASS: launchStealthPersistentContext (headless=true) verified (webdriver=undefined, UA="${fp.userAgent}")`
+        );
+      } finally {
+        if (stealthCtx) {
+          await stealthCtx.close();
+        }
+        fs.rmSync(stealthProfileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      }
+    }
+
     // 1. Check GET /api/social/status initially (no profiles created)
     {
       const res = await fetch(`${baseUrl}/api/social/status`);
@@ -801,6 +884,50 @@ async function run(): Promise<void> {
         .run();
       console.log(
         '[smoke:phase5] PASS: X multi-scroll past 15 duplicates (stagnantRounds reset + informative skip log + 4 new posts) verified'
+      );
+
+      // 6a-2. X Round 0 empty-page diagnostic (url/title/body) + 1x reload recovery on "Something went wrong. Try reloading."
+      const runXReloadRes = await fetch(`${baseUrl}/api/jobs/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'x',
+          keyword: 'transient_x_reload',
+          maxItems: 1,
+          headless: true,
+        }),
+      });
+      assert.equal(runXReloadRes.status, 202);
+      const runXReloadJson = (await runXReloadRes.json()) as { jobId: number };
+      const sseXReload = await waitForJobViaSse(baseUrl, runXReloadJson.jobId, 45_000);
+      assert.equal(
+        sseXReload.terminalStatus.status,
+        'completed',
+        `X transient reload recovery job failed: ${sseXReload.terminalStatus.error}`
+      );
+      assert.equal(
+        sseXReload.terminalStatus.items_found,
+        1,
+        'Expected 1 X tweet recovered after 1x reload on transient error page'
+      );
+      assert.equal(xTransientReloadHits, 2, `Expected exactly 2 hits (initial + 1 reload), got ${xTransientReloadHits}`);
+      assert.ok(
+        sseXReload.logs.some(
+          (entry) =>
+            (entry.message ?? '').includes('title="X Transient Error"') &&
+            (entry.message ?? '').includes('Something went wrong. Try reloading.')
+        ),
+        'Expected Round 0 empty-page diagnostic log to include url, title, and body snippet'
+      );
+      assert.ok(
+        sseXReload.logs.some((entry) => /1x reload/i.test(entry.message ?? '')),
+        'Expected 1x reload recovery log entry on transient X error'
+      );
+      sqlite
+        .prepare(`DELETE FROM raw_posts WHERE source = 'x' AND external_id = '199900000000000001'`)
+        .run();
+      console.log(
+        '[smoke:phase5] PASS: X Round 0 empty-page diagnostics (url/title/body) & 1x transient error reload recovery verified'
       );
     }
 

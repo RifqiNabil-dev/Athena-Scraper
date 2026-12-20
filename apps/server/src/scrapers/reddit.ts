@@ -1,4 +1,4 @@
-import { chromium, type BrowserContext, type Page } from 'playwright';
+import type { BrowserContext, Page } from 'playwright';
 import { env } from '../config/env.js';
 import { getBrowserProfilePath } from '../config/paths.js';
 import { withBrowserLock } from '../services/browserLock.js';
@@ -7,6 +7,7 @@ import {
   isTransientNetworkError,
   withNetworkRetry,
 } from '../utils/networkRetry.js';
+import { launchStealthPersistentContext } from '../utils/playwrightLaunch.js';
 import { getSocialProfileStatus } from './playwrightSocial.js';
 import {
   DEFAULT_EARLY_STOP_DUPLICATES,
@@ -943,21 +944,6 @@ export async function scrapeRedditViaRss(params: {
   }
 }
 
-function buildRedditChromiumArgs(): string[] {
-  const args = [
-    '--disable-blink-features=AutomationControlled',
-    '--no-default-browser-check',
-    '--no-first-run',
-    '--disable-dev-shm-usage',
-  ];
-
-  if (process.env.PLAYWRIGHT_NO_SANDBOX === 'true') {
-    args.push('--no-sandbox', '--disable-setuid-sandbox');
-  }
-
-  return args;
-}
-
 interface ExtractedDomRedditItem {
   external_id: string;
   url: string;
@@ -1792,11 +1778,9 @@ export async function scrapeRedditViaPlaywright(params: {
 
       let context: BrowserContext | null = null;
       try {
-        context = await chromium.launchPersistentContext(profileDir, {
+        context = await launchStealthPersistentContext(profileDir, {
           headless,
           viewport: { width: 1280, height: 850 },
-          args: buildRedditChromiumArgs(),
-          ignoreDefaultArgs: ['--enable-automation'],
         });
 
         const mainPage = context.pages()[0] ?? (await context.newPage());

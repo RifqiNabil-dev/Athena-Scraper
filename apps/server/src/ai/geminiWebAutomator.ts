@@ -1,5 +1,5 @@
 import { eq } from 'drizzle-orm';
-import { chromium, type BrowserContext, type Locator, type Page } from 'playwright';
+import type { BrowserContext, Locator, Page } from 'playwright';
 import { env } from '../config/env.js';
 import { getBrowserProfilePath } from '../config/paths.js';
 import { db, scrapeJobs, type ScrapeJob } from '../db/index.js';
@@ -7,6 +7,7 @@ import type { LogLevel } from '../scrapers/types.js';
 import { withBrowserLock } from '../services/browserLock.js';
 import { emitJobLog, emitJobStatus, type JobStatusPayload } from '../services/jobRunner.js';
 import { withNetworkRetry } from '../utils/networkRetry.js';
+import { launchStealthPersistentContext } from '../utils/playwrightLaunch.js';
 import {
   AnalysisImportError,
   importAnalysisResult,
@@ -111,31 +112,14 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildChromiumArgs(): string[] {
-  const args = [
-    '--disable-blink-features=AutomationControlled',
-    '--no-default-browser-check',
-    '--no-first-run',
-    '--disable-dev-shm-usage',
-  ];
-
-  if (process.env.PLAYWRIGHT_NO_SANDBOX === 'true') {
-    args.push('--no-sandbox', '--disable-setuid-sandbox');
-  }
-
-  return args;
-}
-
 async function launchGeminiContext(headless: boolean): Promise<{
   context: BrowserContext;
   profileDir: string;
 }> {
   const profileDir = getBrowserProfilePath('gemini');
-  const context = await chromium.launchPersistentContext(profileDir, {
+  const context = await launchStealthPersistentContext(profileDir, {
     headless,
     viewport: { width: 1280, height: 800 },
-    args: buildChromiumArgs(),
-    ignoreDefaultArgs: ['--enable-automation'],
   });
   return { context, profileDir };
 }
