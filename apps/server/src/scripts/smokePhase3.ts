@@ -94,7 +94,16 @@ async function run(): Promise<void> {
     isBrowserBusy,
     withBrowserLock,
   } = await import('../services/browserLock.js');
-  const { buildAnalysisPrompt } = await import('../ai/promptBuilder.js');
+  const {
+    buildAnalysisPrompt,
+    DEFAULT_ANALYZE_LIMIT,
+    MAX_ANALYZE_LIMIT,
+    MAX_CONTENT_CHARS_PER_POST,
+    MAX_EXISTING_IDEAS_IN_PROMPT,
+    MAX_IDEA_TITLE_CHARS,
+    MAX_TOTAL_POSTS_CHARS,
+    MIN_ANALYZE_LIMIT,
+  } = await import('../ai/promptBuilder.js');
   const { GEMINI_LOGIN_REQUIRED_MESSAGE } = await import('../ai/geminiWebAutomator.js');
 
   // 1. Test browserLock concurrency, FIFO order, and release on error
@@ -248,12 +257,38 @@ async function run(): Promise<void> {
 
     // 3. Test promptBuilder.ts & POST /api/analyze/generate-prompt
     {
+      assert.equal(MIN_ANALYZE_LIMIT, 10);
+      assert.equal(DEFAULT_ANALYZE_LIMIT, 35);
+      assert.equal(MAX_ANALYZE_LIMIT, 60);
+      assert.equal(MAX_CONTENT_CHARS_PER_POST, 900);
+      assert.equal(MAX_TOTAL_POSTS_CHARS, 28_000);
+      assert.equal(MAX_EXISTING_IDEAS_IN_PROMPT, 60);
+      assert.equal(MAX_IDEA_TITLE_CHARS, 120);
+
       const badLimitRes = await fetch(`${baseUrl}/api/analyze/generate-prompt`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ limit: 5 }),
       });
       assert.equal(badLimitRes.status, 400, 'Expected 400 when limit < 10');
+
+      const overLimitRes = await fetch(`${baseUrl}/api/analyze/generate-prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 61 }),
+      });
+      assert.equal(overLimitRes.status, 400, 'Expected 400 when limit > 60');
+
+      const defaultLimitRes = await fetch(`${baseUrl}/api/analyze/generate-prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(defaultLimitRes.status, 200, 'Expected 200 when using default limit');
+      const defaultLimitJson = (await defaultLimitRes.json()) as {
+        data: { limit: number; postCount: number };
+      };
+      assert.equal(defaultLimitJson.data.limit, 35, 'Expected default analyze limit to be 35');
 
       const promptDirect = buildAnalysisPrompt({ limit: 10 });
       assert.equal(promptDirect.postCount, 10, 'Expected 10 posts in prompt batch');
@@ -655,6 +690,168 @@ async function run(): Promise<void> {
         delete process.env.GEMINI_WEB_URL;
         await new Promise<void>((resolve) => mockGeminiServer.close(() => resolve()));
       }
+    }
+
+    // 6. Test promptBuilder scalability: archived exclusion, >60 active ideas smart relevance,
+    //    120-char title truncation, and 28,000-char dynamic batch budget
+    {
+      // 6a. Seed archived idea with strong keyword match (must be excluded)
+      const archivedTitle = 'Arsip Pembukuan Pajak Freelancer Desain';
+      db.insert(appIdeas)
+        .values({
+          title: archivedTitle,
+          target_user: 'Freelancer desain & ilustrator',
+          problem_statement: 'Susah menghitung pajak dan invoice klien desain setiap bulan.',
+          proposed_solution: 'Kalkulator pajak & invoice otomatis.',
+          evidence_count: 99,
+          avg_urgency: 5,
+          source_post_ids_json: '[]',
+          status: 'archived',
+        })
+        .run();
+
+      // 6b. Seed 2 highly relevant active ideas with low evidence_count (must still rank at top!)
+      const relevantIdea1 = 'Pelacak Pajak & Invoice Freelancer Desain';
+      const relevantIdea2 = 'Kalkulator Termin Pembayaran Proyek Ilustrasi';
+      const longTitleBase =
+        'Manajer Kontrak Revisi Klien Freelancer Desain Grafis Dengan Pengingat Termin Pembayaran Otomatis Dan Arsip Invoice Pajak Lengkap Untuk Studio Kecil';
+      assert.ok(longTitleBase.length > MAX_IDEA_TITLE_CHARS, 'Test long title must exceed 120 chars');
+
+      db.insert(appIdeas)
+        .values([
+          {
+            title: relevantIdea1,
+            target_user: 'Freelancer desain grafis & ilustrator',
+            problem_statement: 'Freelancer bingung menghitung pajak bulanan dan membuat invoice klien.',
+            proposed_solution: 'Generator invoice plus estimasi pajak penghasilan freelancer.',
+            evidence_count: 1,
+            avg_urgency: 4,
+            source_post_ids_json: '[]',
+            status: 'new',
+          },
+          {
+            title: relevantIdea2,
+            target_user: 'Ilustrator & pekerja kreatif lepas',
+            problem_statement: 'Termin pembayaran proyek ilustrasi sering molor tanpa pengingat otomatis.',
+            proposed_solution: 'Pelacak termin pembayaran dan penagihan invoice berkala.',
+            evidence_count: 1,
+            avg_urgency: 4,
+            source_post_ids_json: '[]',
+            status: 'validated',
+          },
+          {
+            title: longTitleBase,
+            target_user: 'Studio desain independen',
+            problem_statement: 'Kontrak revisi dan termin pembayaran freelancer desain sering berantakan.',
+            proposed_solution: 'Workspace kontrak, termin, dan invoice pajak terintegrasi.',
+            evidence_count: 2,
+            avg_urgency: 4,
+            source_post_ids_json: '[]',
+            status: 'new',
+          },
+        ])
+        .run();
+
+      // 6c. Seed 65 unrelated active ideas with higher evidence_count & newer IDs (> 60 total active ideas)
+      const unrelatedRows = [];
+      for (let i = 1; i <= 65; i += 1) {
+        unrelatedRows.push({
+          title: `Pemantau Hidroponik Kebun Vertikal #${i}`,
+          target_user: 'Penghobi tanaman hidroponik rumah',
+          problem_statement: `Sensor nutrisi pH air hidroponik sering tidak tercatat rutin #${i}.`,
+          proposed_solution: 'Log pH air dan jadwal panen sayuran rumahan.',
+          evidence_count: 10 + (i % 5),
+          avg_urgency: 3,
+          source_post_ids_json: '[]',
+          status: 'new',
+        });
+      }
+      db.insert(appIdeas).values(unrelatedRows).run();
+
+      // 6d. Seed 45 long unanalyzed posts (~950 chars each -> > 28,000 chars total) mentioning freelancer/pajak/invoice/termin/ilustrasi
+      const fillerSentence =
+        'Sebagai freelancer desain grafis dan ilustrator, saya kewalahan mengurus invoice klien, termin pembayaran proyek, serta perhitungan pajak bulanan yang selalu berubah-ubah dan memakan waktu lama setiap akhir bulan. ';
+      const longPostContent = fillerSentence.repeat(5); // ~1060 chars, truncated to 900 chars per post
+      assert.ok(longPostContent.length > MAX_CONTENT_CHARS_PER_POST);
+
+      const longPostsToInsert = [];
+      for (let i = 1; i <= 45; i += 1) {
+        longPostsToInsert.push({
+          source: 'reddit',
+          external_id: `scale-long-post-${i}`,
+          url: `https://www.reddit.com/r/freelance/comments/scale_${i}/`,
+          content: `[Post #${i}] ${longPostContent}`,
+          rating_or_score: 20 + i,
+          posted_at: '2026-12-20T01:00:00.000Z',
+          is_analyzed: false,
+        });
+      }
+      db.insert(rawPosts).values(longPostsToInsert).run();
+
+      // Run buildAnalysisPrompt with limit=45 against real MAX_TOTAL_POSTS_CHARS (28,000)
+      const scalePrompt = buildAnalysisPrompt({ limit: 45 });
+
+      // Assert archived idea is excluded
+      assert.ok(
+        !scalePrompt.existingIdeaTitles.includes(archivedTitle) &&
+          !scalePrompt.prompt.includes(archivedTitle),
+        'Archived app_idea must NEVER be included in existingIdeaTitles or prompt'
+      );
+
+      // Assert >60 active ideas capped at 60 and keyword-matching ideas prioritized at top
+      assert.ok(
+        scalePrompt.totalActiveIdeasInDb > MAX_EXISTING_IDEAS_IN_PROMPT,
+        `Expected totalActiveIdeasInDb > 60, got ${scalePrompt.totalActiveIdeasInDb}`
+      );
+      assert.equal(
+        scalePrompt.existingIdeaTitles.length,
+        MAX_EXISTING_IDEAS_IN_PROMPT,
+        'Prompt must inject at most 60 existing ideas'
+      );
+      assert.ok(
+        scalePrompt.existingIdeaTitles.slice(0, 5).includes(relevantIdea1),
+        `Expected keyword-matched idea "${relevantIdea1}" in top 5, got: ${scalePrompt.existingIdeaTitles.slice(0, 5).join(' | ')}`
+      );
+      assert.ok(
+        scalePrompt.existingIdeaTitles.slice(0, 5).includes(relevantIdea2),
+        `Expected keyword-matched idea "${relevantIdea2}" in top 5, got: ${scalePrompt.existingIdeaTitles.slice(0, 5).join(' | ')}`
+      );
+      assert.ok(
+        scalePrompt.existingIdeaTitles.every((title) => title.length <= MAX_IDEA_TITLE_CHARS),
+        'Every injected existing idea title must be <= 120 chars'
+      );
+
+      // Assert dynamic character budget trimmed the 45 long posts cleanly to <= 28,000 chars
+      assert.equal(
+        scalePrompt.trimmedByCharBudget,
+        true,
+        'Expected trimmedByCharBudget=true when 45 long posts exceed 28,000 chars'
+      );
+      assert.ok(
+        scalePrompt.postCount >= 1 && scalePrompt.postCount < 45,
+        `Expected 1 <= postCount < 45 after char-budget trim, got ${scalePrompt.postCount}`
+      );
+      assert.ok(
+        scalePrompt.totalPostsChars <= MAX_TOTAL_POSTS_CHARS,
+        `Expected totalPostsChars <= ${MAX_TOTAL_POSTS_CHARS}, got ${scalePrompt.totalPostsChars}`
+      );
+
+      // Assert minimum-1-post guarantee when char budget is smaller than a single post
+      const tinyBudgetPrompt = buildAnalysisPrompt({ limit: 10, maxTotalPostsChars: 100 });
+      assert.equal(
+        tinyBudgetPrompt.postCount,
+        1,
+        'Char budget trimming must always keep at least 1 post'
+      );
+      assert.equal(
+        tinyBudgetPrompt.trimmedByCharBudget,
+        true,
+        'Expected trimmedByCharBudget=true when subsequent posts exceed tiny budget'
+      );
+
+      console.log(
+        `[smoke:phase3] PASS: Scalability verified (archived excluded, ${scalePrompt.existingIdeaTitles.length}/${scalePrompt.totalActiveIdeasInDb} active ideas prioritized, dynamic budget trimmed 45 -> ${scalePrompt.postCount} posts @ ${scalePrompt.totalPostsChars} chars, min-1-post guaranteed)`
+      );
     }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

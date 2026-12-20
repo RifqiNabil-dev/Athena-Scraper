@@ -4,6 +4,7 @@ import { schedule, validate, type ScheduledTask } from 'node-cron';
 import { z } from 'zod';
 import { startGeminiAnalyzeJobWithCompletion } from '../ai/geminiWebAutomator.js';
 import {
+  clampAnalyzeLimit,
   DEFAULT_ANALYZE_LIMIT,
   MAX_ANALYZE_LIMIT,
   MIN_ANALYZE_LIMIT,
@@ -222,7 +223,22 @@ function loadConfigFromDisk(): SchedulerConfig {
       return defaults;
     }
 
-    const patchParsed = schedulerPatchSchema.safeParse(parsedJson);
+    // Safely migrate/clamp legacy analyzeLimit (e.g. 50 or 100) to [MIN_ANALYZE_LIMIT, MAX_ANALYZE_LIMIT]
+    // before Zod validation so other scheduler settings are preserved without resetting.
+    const diskCandidate: Record<string, unknown> = { ...parsedJson };
+    let migratedAnalyzeLimit = false;
+    if (diskCandidate.analyzeLimit !== undefined) {
+      const rawLimitNum = Number(diskCandidate.analyzeLimit);
+      const clampedLimit = Number.isFinite(rawLimitNum)
+        ? clampAnalyzeLimit(rawLimitNum)
+        : defaults.analyzeLimit;
+      if (clampedLimit !== diskCandidate.analyzeLimit) {
+        migratedAnalyzeLimit = true;
+      }
+      diskCandidate.analyzeLimit = clampedLimit;
+    }
+
+    const patchParsed = schedulerPatchSchema.safeParse(diskCandidate);
     const mergedEditable = {
       enabled: defaults.enabled,
       cronExpression: defaults.cronExpression,
@@ -293,8 +309,8 @@ function loadConfigFromDisk(): SchedulerConfig {
         typeof parsedJson.updatedAt === 'string' ? parsedJson.updatedAt : defaults.updatedAt,
     };
 
-    // Rewrite normalized file if startup reset a stale 'running' state
-    if (rawStatus === 'running') {
+    // Rewrite normalized file if startup reset a stale 'running' state or migrated legacy analyzeLimit
+    if (rawStatus === 'running' || migratedAnalyzeLimit) {
       writeConfigToDisk(restored);
     }
 

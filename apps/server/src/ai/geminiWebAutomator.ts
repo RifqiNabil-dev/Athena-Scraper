@@ -7,6 +7,7 @@ import type { LogLevel } from '../scrapers/types.js';
 import { withBrowserLock } from '../services/browserLock.js';
 import { emitJobLog, emitJobStatus, type JobStatusPayload } from '../services/jobRunner.js';
 import {
+  AnalysisImportError,
   importAnalysisResult,
   type ImportAnalysisSummary,
 } from './importer.js';
@@ -573,12 +574,21 @@ export async function runGeminiWebAnalysis(
         };
       }
 
+      const budgetSummary = promptResult.trimmedByCharBudget
+        ? `dipangkas char budget dari limit ${promptResult.limit} (teks post ${promptResult.totalPostsChars.toLocaleString('id-ID')} kar)`
+        : `sesuai kuota batch (teks post ${promptResult.totalPostsChars.toLocaleString('id-ID')} kar)`;
+
       log(
-        `Menyiapkan batch prompt untuk ${promptResult.postCount} raw_posts (${promptResult.existingIdeaTitles.length} ide aplikasi eksisting di DB)...`,
+        `Batch prompt siap: ${promptResult.postCount} raw_posts terpilih (${budgetSummary}, trimmedByCharBudget=${promptResult.trimmedByCharBudget}), total prompt ${promptResult.prompt.length.toLocaleString('id-ID')} karakter, konteks ide eksisting ${promptResult.existingIdeaTitles.length} dari ${promptResult.totalActiveIdeasInDb} ide aktif.`,
         'info',
         {
           postCount: promptResult.postCount,
+          limit: promptResult.limit,
+          trimmedByCharBudget: promptResult.trimmedByCharBudget,
+          totalPostsChars: promptResult.totalPostsChars,
           promptLength: promptResult.prompt.length,
+          existingIdeasInjected: promptResult.existingIdeaTitles.length,
+          totalActiveIdeasInDb: promptResult.totalActiveIdeasInDb,
         }
       );
 
@@ -624,7 +634,24 @@ export async function runGeminiWebAnalysis(
         );
 
         log('Mengekstrak, memvalidasi (Zod), dan mengimpor hasil JSON ke SQLite...', 'info');
-        const importSummary = importAnalysisResult(rawResponseText);
+        let importSummary: ImportAnalysisSummary;
+        try {
+          importSummary = importAnalysisResult(rawResponseText);
+        } catch (importErr) {
+          if (importErr instanceof AnalysisImportError && importErr.code === 'JSON_PARSE_ERROR') {
+            log(
+              `Respons JSON Gemini Web gagal di-parse (${rawResponseText.length.toLocaleString('id-ID')} karakter) — kemungkinan respons terpotong atau tidak lengkap. Saran: turunkan batchSize (mis. ke 20–25) atau gunakan Mode Fallback Manual (Copy Prompt & Import JSON).`,
+              'warn',
+              {
+                code: importErr.code,
+                responseLength: rawResponseText.length,
+                postCount: promptResult.postCount,
+                promptLength: promptResult.prompt.length,
+              }
+            );
+          }
+          throw importErr;
+        }
 
         log(
           `Impor selesai: ${importSummary.postsMarkedAnalyzed} post ditandai analyzed, ${importSummary.painPointsInserted} pain points, ${importSummary.appIdeasCreated} ide baru, ${importSummary.appIdeasUpdated} ide diperbarui.`,

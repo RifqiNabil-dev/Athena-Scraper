@@ -22,6 +22,9 @@ export interface SchedulerPanelProps {
 }
 
 const SOCIAL_MAX_ITEMS_CAP = 50;
+const GEMINI_MIN_BATCH = 10;
+const GEMINI_DEFAULT_BATCH = 35;
+const GEMINI_MAX_BATCH = 60;
 
 const CRON_PRESETS = [
   { label: 'Mingguan — Senin 09:00', value: '0 9 * * 1' },
@@ -103,7 +106,7 @@ const INITIAL_DRAFT: SchedulerDraft = {
   redditTimeFilter: 'week',
   maxItems: 50,
   autoAnalyze: true,
-  analyzeLimit: 50,
+  analyzeLimit: GEMINI_DEFAULT_BATCH,
 };
 
 export function SchedulerPanel({
@@ -173,7 +176,10 @@ export function SchedulerPanel({
       redditTimeFilter: merged.redditTimeFilter,
       maxItems: Math.max(1, Math.min(upperMax, Math.trunc(merged.maxItems) || 50)),
       autoAnalyze: merged.autoAnalyze,
-      analyzeLimit: Math.max(10, Math.min(100, Math.trunc(merged.analyzeLimit) || 50)),
+      analyzeLimit: Math.max(
+        GEMINI_MIN_BATCH,
+        Math.min(GEMINI_MAX_BATCH, Math.trunc(merged.analyzeLimit) || GEMINI_DEFAULT_BATCH)
+      ),
     };
   };
 
@@ -554,27 +560,45 @@ export function SchedulerPanel({
                   className="mb-1 flex items-center gap-1.5 text-xs font-bold text-[#A6A4B0]"
                 >
                   <Sparkles className="h-3.5 w-3.5 text-[#B49BF7]" aria-hidden="true" />
-                  <span>Batch Gemini (10–100 post)</span>
+                  <span>Batch Gemini (10–60 post)</span>
                 </label>
                 <input
                   id="scheduler-analyze-limit"
                   name="analyzeLimit"
                   type="number"
-                  min={10}
-                  max={100}
+                  min={GEMINI_MIN_BATCH}
+                  max={GEMINI_MAX_BATCH}
+                  aria-describedby="scheduler-analyze-limit-help"
                   disabled={!draft.autoAnalyze}
                   value={draft.analyzeLimit}
                   onChange={(e) =>
                     setDraft((prev) => ({
                       ...prev,
+                      analyzeLimit: Number(e.target.value) || GEMINI_DEFAULT_BATCH,
+                    }))
+                  }
+                  onBlur={() =>
+                    setDraft((prev) => ({
+                      ...prev,
                       analyzeLimit: Math.max(
-                        10,
-                        Math.min(100, Number(e.target.value) || 50)
+                        GEMINI_MIN_BATCH,
+                        Math.min(
+                          GEMINI_MAX_BATCH,
+                          Math.trunc(prev.analyzeLimit) || GEMINI_DEFAULT_BATCH
+                        )
                       ),
                     }))
                   }
                   className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-3 py-2 font-mono text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#B49BF7] disabled:cursor-not-allowed"
                 />
+                <p
+                  id="scheduler-analyze-limit-help"
+                  className="mt-1 text-[11px] leading-relaxed text-[#A6A4B0]"
+                >
+                  Otomatis menyesuaikan anggaran karakter (
+                  <span className="font-mono text-[#F2EFE9]">&lt;= 28rb kar</span>) untuk post
+                  panjang seperti Reddit.
+                </p>
               </div>
 
               {/* Last Run Summary */}

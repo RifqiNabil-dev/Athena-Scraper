@@ -48,6 +48,9 @@ export interface ScrapeConsoleTabProps {
 type ScraperSource = 'playstore' | 'reddit' | SocialPlatform;
 
 const SOCIAL_MAX_ITEMS_CAP = 50;
+const GEMINI_MIN_BATCH = 10;
+const GEMINI_DEFAULT_BATCH = 35;
+const GEMINI_MAX_BATCH = 60;
 
 async function copyTextWithFallback(text: string): Promise<boolean> {
   try {
@@ -110,7 +113,7 @@ export function ScrapeConsoleTab({
   } | null>(null);
 
   // Gemini Web AI Analyzer state
-  const [batchSize, setBatchSize] = useState(50);
+  const [batchSize, setBatchSize] = useState(GEMINI_DEFAULT_BATCH);
   const [headless, setHeadless] = useState(true);
   const [runningGemini, setRunningGemini] = useState(false);
   const [geminiFeedback, setGeminiFeedback] = useState<{
@@ -252,7 +255,10 @@ export function ScrapeConsoleTab({
 
   const handleRunGemini = async () => {
     setGeminiFeedback(null);
-    const clampedBatch = Math.max(10, Math.min(100, Math.trunc(batchSize) || 50));
+    const clampedBatch = Math.max(
+      GEMINI_MIN_BATCH,
+      Math.min(GEMINI_MAX_BATCH, Math.trunc(batchSize) || GEMINI_DEFAULT_BATCH)
+    );
     setBatchSize(clampedBatch);
     setRunningGemini(true);
 
@@ -278,7 +284,10 @@ export function ScrapeConsoleTab({
   const handleCopyPrompt = async () => {
     setPromptFeedback(null);
     setCopyingPrompt(true);
-    const clampedBatch = Math.max(10, Math.min(100, Math.trunc(batchSize) || 50));
+    const clampedBatch = Math.max(
+      GEMINI_MIN_BATCH,
+      Math.min(GEMINI_MAX_BATCH, Math.trunc(batchSize) || GEMINI_DEFAULT_BATCH)
+    );
     setBatchSize(clampedBatch);
 
     try {
@@ -998,34 +1007,53 @@ export function ScrapeConsoleTab({
           ) : null}
 
           {/* Batch Size + Headless Toggle + Run Gemini Web */}
-          <div className="flex flex-wrap items-end gap-3">
-            <div className="w-28">
-              <label
-                htmlFor="gemini-batch-size"
-                className="mb-1 block text-xs font-bold text-[#A6A4B0]"
-              >
-                Batch Size
-              </label>
-              <input
-                id="gemini-batch-size"
-                type="number"
-                min={10}
-                max={100}
-                value={batchSize}
-                onChange={(e) => setBatchSize(Number(e.target.value) || 50)}
-                className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2 font-mono text-sm font-bold text-[#F2EFE9] outline-none focus:border-[#B49BF7]"
-              />
-            </div>
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div className="w-48 sm:w-52">
+                <label
+                  htmlFor="gemini-batch-size"
+                  className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                >
+                  Batch Gemini (10–60 post)
+                </label>
+                <input
+                  id="gemini-batch-size"
+                  type="number"
+                  min={GEMINI_MIN_BATCH}
+                  max={GEMINI_MAX_BATCH}
+                  aria-describedby="gemini-batch-size-help"
+                  value={batchSize}
+                  onChange={(e) => setBatchSize(Number(e.target.value) || GEMINI_DEFAULT_BATCH)}
+                  onBlur={() =>
+                    setBatchSize((prev) =>
+                      Math.max(
+                        GEMINI_MIN_BATCH,
+                        Math.min(GEMINI_MAX_BATCH, Math.trunc(prev) || GEMINI_DEFAULT_BATCH)
+                      )
+                    )
+                  }
+                  className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2 font-mono text-sm font-bold text-[#F2EFE9] outline-none focus:border-[#B49BF7]"
+                />
+              </div>
 
-            <div className="pb-1">
-              <NeoToggle
-                checked={headless}
-                onChange={setHeadless}
-                label="Headless"
-                description={headless ? 'Background' : 'Tampilkan browser'}
-                accent="lavender"
-              />
+              <div className="pb-1">
+                <NeoToggle
+                  checked={headless}
+                  onChange={setHeadless}
+                  label="Headless"
+                  description={headless ? 'Background' : 'Tampilkan browser'}
+                  accent="lavender"
+                />
+              </div>
             </div>
+            <p
+              id="gemini-batch-size-help"
+              className="text-[11px] leading-relaxed text-[#A6A4B0]"
+            >
+              Otomatis menyesuaikan anggaran karakter (
+              <span className="font-mono text-[#F2EFE9]">&lt;= 28rb kar</span>) untuk post panjang
+              seperti Reddit.
+            </p>
           </div>
 
           <NeoButton

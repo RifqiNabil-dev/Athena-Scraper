@@ -214,6 +214,9 @@ export interface GeneratePromptResult {
   postIds: number[];
   existingIdeaTitles: string[];
   limit: number;
+  trimmedByCharBudget?: boolean;
+  totalPostsChars?: number;
+  totalActiveIdeasInDb?: number;
 }
 
 export interface ImportAnalysisSummary {

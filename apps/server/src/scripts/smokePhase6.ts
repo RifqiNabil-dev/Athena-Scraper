@@ -241,12 +241,41 @@ async function run(): Promise<void> {
     const initialState = (await getRes.json()) as SchedulerApiResponse;
     assert.equal(initialState.data.enabled, false);
     assert.equal(initialState.data.cronExpression, '0 9 * * 1');
+    assert.equal(initialState.data.analyzeLimit, 35, 'Expected default scheduler analyzeLimit=35');
     assert.equal(initialState.runtime.taskScheduled, false);
     assert.equal(
       initialState.runtime.configPath,
       'scheduler.json',
       'Expected safe relative runtime.configPath'
     );
+
+    // Verify legacy scheduler.json with analyzeLimit=100 is safely clamped to <= 60 without resetting other fields
+    const legacyPayload = {
+      ...initialState.data,
+      cronExpression: '0 8 * * *',
+      target: 'legacy-migrated-target',
+      analyzeLimit: 100,
+    };
+    fs.writeFileSync(paths.schedulerFile, JSON.stringify(legacyPayload, null, 2), 'utf8');
+    const migratedState = initScheduler();
+    assert.equal(
+      migratedState.data.analyzeLimit,
+      60,
+      `Expected legacy analyzeLimit=100 to be clamped to 60, got ${migratedState.data.analyzeLimit}`
+    );
+    assert.equal(
+      migratedState.data.target,
+      'legacy-migrated-target',
+      'Legacy analyzeLimit migration must preserve existing target without resetting config'
+    );
+    assert.equal(
+      migratedState.data.cronExpression,
+      '0 8 * * *',
+      'Legacy analyzeLimit migration must preserve existing cronExpression'
+    );
+    // Restore default config before continuing
+    fs.writeFileSync(paths.schedulerFile, JSON.stringify(initialState.data, null, 2), 'utf8');
+    initScheduler();
 
     // Invalid cron must return 400
     const badCronRes = await fetch(`${baseUrl}/api/scheduler`, {
