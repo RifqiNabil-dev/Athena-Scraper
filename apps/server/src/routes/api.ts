@@ -61,6 +61,7 @@ const playStoreRunSchema = z.object({
   keyword: z.string().trim().optional(),
   query: z.string().trim().optional(),
   mode: z.enum(['auto', 'appId', 'search']).optional(),
+  sort: z.enum(['newest', 'helpfulness', 'rating']).default('newest'),
   lang: z.string().trim().min(2).max(10).default('id'),
   country: z.string().trim().min(2).max(10).default('id'),
   minRating: z.coerce.number().int().min(1).max(5).default(1),
@@ -106,11 +107,14 @@ const socialRunCommonFields = {
 const threadsRunSchema = z.object({
   source: z.literal('threads'),
   ...socialRunCommonFields,
+  sort: z.enum(['recent', 'top']).default('recent'),
 });
 
 const xRunSchema = z.object({
   source: z.literal('x'),
   ...socialRunCommonFields,
+  sort: z.enum(['latest', 'top']).default('latest'),
+  timeFilter: z.enum(['all', 'day', 'week', 'month', 'year']).default('all'),
 });
 
 const runJobSchema = z
@@ -393,6 +397,7 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         source: 'playstore',
         target,
         mode,
+        sort: data.sort,
         lang: data.lang,
         country: data.country,
         minRating: data.minRating,
@@ -406,11 +411,27 @@ apiRouter.post('/jobs/run', (req, res, next) => {
           ? { earlyStopDuplicates: data.earlyStopDuplicates }
           : {}),
       };
-    } else if (data.source === 'threads' || data.source === 'x') {
+    } else if (data.source === 'threads') {
       const keyword = (data.keyword || data.query || data.target || '').trim();
       jobInput = {
-        source: data.source,
+        source: 'threads',
         keyword,
+        sort: data.sort,
+        maxItems: data.maxItems,
+        headless: data.headless,
+        skipExisting: data.skipExisting,
+        earlyStopOnDuplicates: data.earlyStopOnDuplicates,
+        ...(data.earlyStopDuplicates !== undefined
+          ? { earlyStopDuplicates: data.earlyStopDuplicates }
+          : {}),
+      };
+    } else if (data.source === 'x') {
+      const keyword = (data.keyword || data.query || data.target || '').trim();
+      jobInput = {
+        source: 'x',
+        keyword,
+        sort: data.sort,
+        timeFilter: data.timeFilter,
         maxItems: data.maxItems,
         headless: data.headless,
         skipExisting: data.skipExisting,

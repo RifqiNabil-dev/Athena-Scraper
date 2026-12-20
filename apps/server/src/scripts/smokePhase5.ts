@@ -142,6 +142,7 @@ async function run(): Promise<void> {
   const { isBrowserBusy } = await import('../services/browserLock.js');
   const { resolveBrowserProfilePath } = await import('../config/paths.js');
   const { scrapeRedditViaRss } = await import('../scrapers/reddit.js');
+  const { getPlatformSearchUrl } = await import('../scrapers/playwrightSocial.js');
   const { launchStealthPersistentContext } = await import('../utils/playwrightLaunch.js');
 
   const app = createApp();
@@ -156,6 +157,7 @@ async function run(): Promise<void> {
   // Local mock server for Threads & X (login, unauth redirect, GraphQL network interception, DOM fallback)
   let threadsAuthMode: 'unauthenticated' | 'authenticated' = 'unauthenticated';
   let xTransientReloadHits = 0;
+  let lastXSearchReqUrl = '';
   const mockSocialServer = http.createServer((req, res) => {
     const reqUrl = req.url ?? '/';
 
@@ -243,6 +245,7 @@ async function run(): Promise<void> {
 
     // X search page (DOM Fallback WITHOUT data-testid="tweet", role="article", or data-testid="tweetText")
     if (reqUrl.startsWith('/x/search')) {
+      lastXSearchReqUrl = reqUrl;
       if (reqUrl.includes('transient_x_reload')) {
         xTransientReloadHits += 1;
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -435,6 +438,91 @@ async function run(): Promise<void> {
   process.env.X_BASE_URL = `${mockBase}/x`;
 
   try {
+    // 0a. Unit verification of getPlatformSearchUrl (Threads recent vs top, X latest vs top, X since: timeFilter)
+    {
+      const thDefaultUrl = getPlatformSearchUrl('threads', 'kasir offline');
+      const thRecentUrl = getPlatformSearchUrl('threads', 'kasir offline', { sort: 'recent' });
+      const thTopUrl = getPlatformSearchUrl('threads', 'kasir offline', { sort: 'top' });
+
+      assert.equal(thDefaultUrl, thRecentUrl, 'Threads default sort must match recent');
+      assert.ok(
+        thRecentUrl.includes('serp_type=default') && thRecentUrl.includes('&filter=recent'),
+        `Threads recent URL must include filter=recent, got: ${thRecentUrl}`
+      );
+      assert.ok(
+        thTopUrl.includes('serp_type=default') && !thTopUrl.includes('filter=recent'),
+        `Threads top URL must omit filter=recent, got: ${thTopUrl}`
+      );
+
+      const xDefaultUrl = getPlatformSearchUrl('x', 'kasir umkm');
+      const xLatestUrl = getPlatformSearchUrl('x', 'kasir umkm', {
+        sort: 'latest',
+        timeFilter: 'all',
+      });
+      assert.equal(xDefaultUrl, xLatestUrl, 'X default sort must match latest + all');
+      assert.ok(
+        xLatestUrl.includes('src=typed_query') && xLatestUrl.includes('&f=live'),
+        `X latest URL must include f=live, got: ${xLatestUrl}`
+      );
+      assert.equal(
+        new URL(xLatestUrl).searchParams.get('q'),
+        'kasir umkm',
+        'X timeFilter=all must not append since:'
+      );
+
+      const fixedNow = new Date(2026, 11, 20, 12, 0, 0); // 2026-12-20 local
+      const xTopMonthFixed = getPlatformSearchUrl('x', 'kasir umkm', {
+        sort: 'top',
+        timeFilter: 'month',
+        now: fixedNow,
+      });
+      assert.ok(
+        xTopMonthFixed.includes('src=typed_query') && !xTopMonthFixed.includes('f=live'),
+        `X top URL must omit f=live, got: ${xTopMonthFixed}`
+      );
+      assert.equal(
+        new URL(xTopMonthFixed).searchParams.get('q'),
+        'kasir umkm since:2026-11-20',
+        `X timeFilter=month (-30d from 2026-12-20) must append since:2026-11-20, got: ${xTopMonthFixed}`
+      );
+
+      const xMonthLive = getPlatformSearchUrl('x', 'kasir umkm', {
+        sort: 'top',
+        timeFilter: 'month',
+      });
+      assert.match(
+        new URL(xMonthLive).searchParams.get('q') ?? '',
+        /^kasir umkm since:\d{4}-\d{2}-\d{2}$/,
+        `X timeFilter=month live clock must append since:YYYY-MM-DD, got: ${xMonthLive}`
+      );
+
+      const xExistingSince = getPlatformSearchUrl('x', 'kasir umkm since:2026-01-15', {
+        sort: 'top',
+        timeFilter: 'month',
+        now: fixedNow,
+      });
+      assert.equal(
+        new URL(xExistingSince).searchParams.get('q'),
+        'kasir umkm since:2026-01-15',
+        'X timeFilter must NOT duplicate since: when keyword already has since:'
+      );
+
+      const xExistingUntil = getPlatformSearchUrl('x', 'kasir umkm UNTIL:2026-12-01', {
+        sort: 'latest',
+        timeFilter: 'week',
+        now: fixedNow,
+      });
+      assert.equal(
+        new URL(xExistingUntil).searchParams.get('q'),
+        'kasir umkm UNTIL:2026-12-01',
+        'X timeFilter must NOT append since: when keyword already has until: (case-insensitive)'
+      );
+
+      console.log(
+        '[smoke:phase5] PASS: getPlatformSearchUrl verified (Threads recent/top, X latest/top, X since: timeFilter & no duplicate operator)'
+      );
+    }
+
     // 0. Verify launchStealthPersistentContext(..., { headless: true }) anti-headless fingerprint
     {
       const stealthProfileDir = path.join(smokeDir, 'tmp-stealth-verify');
@@ -878,12 +966,67 @@ async function run(): Promise<void> {
         'Expected informative X Round 1 log showing 7 old posts skipped (total skipped=15) and continuing scroll'
       );
 
+      // 6a-1b. X sort='top' + timeFilter='month' with earlyStopOnDuplicates=true:
+      // Must omit f=live, include since:YYYY-MM-DD, skip all 15 old posts without premature early stop, and collect 4 new posts!
+      sqlite
+        .prepare(
+          `DELETE FROM raw_posts WHERE source = 'x' AND external_id IN ('190000000000000016','190000000000000017','190000000000000018','190000000000000019')`
+        )
+        .run();
+      lastXSearchReqUrl = '';
+      const runXTopRes = await fetch(`${baseUrl}/api/jobs/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'x',
+          keyword: 'gali_next_x',
+          sort: 'top',
+          timeFilter: 'month',
+          maxItems: 4,
+          headless: true,
+          skipExisting: true,
+          earlyStopOnDuplicates: true,
+        }),
+      });
+      assert.equal(runXTopRes.status, 202);
+      const runXTopJson = (await runXTopRes.json()) as { jobId: number };
+      const sseXTop = await waitForJobViaSse(baseUrl, runXTopJson.jobId, 45_000);
+      assert.equal(
+        sseXTop.terminalStatus.status,
+        'completed',
+        `X top sort-aware job failed: ${sseXTop.terminalStatus.error}`
+      );
+      assert.ok(
+        lastXSearchReqUrl && !lastXSearchReqUrl.includes('f=live'),
+        `Expected X sort=top search URL without f=live, got: ${lastXSearchReqUrl}`
+      );
+      assert.ok(
+        decodeURIComponent(lastXSearchReqUrl).includes('since:'),
+        `Expected X timeFilter=month search URL to include since:YYYY-MM-DD, got: ${lastXSearchReqUrl}`
+      );
+      assert.equal(
+        sseXTop.terminalStatus.items_found,
+        4,
+        'Expected 4 new X tweets on sort=top even with earlyStopOnDuplicates=true'
+      );
+      assert.equal(sseXTop.terminalStatus.inserted_count, 4, 'Expected 4 new X tweets inserted on sort=top');
+      assert.equal(
+        sseXTop.terminalStatus.duplicate_count,
+        15,
+        'Expected all 15 old X tweets skipped on sort=top without early stop'
+      );
+      assert.equal(
+        sseXTop.terminalStatus.stopped_early,
+        false,
+        'Expected stopped_early=false on X sort=top even when earlyStopOnDuplicates=true'
+      );
+
       // Clean up the 19 extra X dig rows so Raw Posts UI check below still sees the 5 original X rows
       sqlite
         .prepare(`DELETE FROM raw_posts WHERE source = 'x' AND external_id LIKE '1900000000000000%'`)
         .run();
       console.log(
-        '[smoke:phase5] PASS: X multi-scroll past 15 duplicates (stagnantRounds reset + informative skip log + 4 new posts) verified'
+        '[smoke:phase5] PASS: X multi-scroll past 15 duplicates & sort=top + timeFilter=month sort-aware non-early-stop verified'
       );
 
       // 6a-2. X Round 0 empty-page diagnostic (url/title/body) + 1x reload recovery on "Something went wrong. Try reloading."
@@ -1030,9 +1173,43 @@ async function run(): Promise<void> {
           'Expected "Berhenti Cepat Saat Duplikat" toggle to be re-enabled when "Lewati Postingan Lama" is ON'
         );
 
-        // Switch to X (Twitter)
+        // Verify Threads sort dropdown & sort-aware early stop toggle behavior
+        await page.locator('#threads-sort').waitFor({ state: 'visible' });
+        await page.locator('#threads-sort').selectOption('top');
+        assert.equal(
+          await earlyStopToggle.isDisabled(),
+          true,
+          'Expected "Berhenti Cepat Saat Duplikat" toggle to be disabled when Threads sort=top'
+        );
+        await page.locator('#threads-sort').selectOption('recent');
+        assert.equal(
+          await earlyStopToggle.isDisabled(),
+          false,
+          'Expected "Berhenti Cepat Saat Duplikat" toggle to be re-enabled when Threads sort=recent'
+        );
+
+        // Switch to X (Twitter) and verify Sort & Rentang Waktu dropdowns
         await page.getByRole('button', { name: 'X (Twitter)', exact: true }).click();
         await page.getByLabel(/Keyword Keluhan \(X\)/).waitFor({ state: 'visible' });
+        await page.locator('#x-sort').waitFor({ state: 'visible' });
+        await page.locator('#x-time-filter').waitFor({ state: 'visible' });
+        await page.getByText(/since:YYYY-MM-DD/).waitFor({ state: 'visible' });
+
+        // Switch to Google Play Store and verify Urutan Ulasan dropdown + sort-aware toggle
+        await page.getByRole('button', { name: 'Google Play Store', exact: true }).click();
+        await page.locator('#ps-sort').waitFor({ state: 'visible' });
+        await page.locator('#ps-sort').selectOption('helpfulness');
+        assert.equal(
+          await earlyStopToggle.isDisabled(),
+          true,
+          'Expected "Berhenti Cepat Saat Duplikat" toggle to be disabled when Play Store sort=helpfulness'
+        );
+        await page.locator('#ps-sort').selectOption('newest');
+        assert.equal(
+          await earlyStopToggle.isDisabled(),
+          false,
+          'Expected "Berhenti Cepat Saat Duplikat" toggle to be enabled when Play Store sort=newest'
+        );
 
         // Switch to Reddit and verify optional Reddit session status card
         await page.getByRole('button', { name: 'Reddit (.json)', exact: true }).click();

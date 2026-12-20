@@ -16,6 +16,13 @@ export interface HealthPayload {
 
 export type SocialPlatform = 'threads' | 'x';
 export type SocialLoginPlatform = SocialPlatform | 'reddit';
+export type PlayStoreSort = 'newest' | 'helpfulness' | 'rating';
+export type RedditSort = 'relevance' | 'hot' | 'top' | 'new' | 'comments';
+export type RedditTimeFilter = 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
+export type ThreadsSort = 'recent' | 'top';
+export type XSort = 'latest' | 'top';
+export type SocialSort = ThreadsSort | XSort;
+export type XTimeFilter = 'all' | 'day' | 'week' | 'month' | 'year';
 
 export interface SocialProfileInfo {
   platform: SocialLoginPlatform;
@@ -48,13 +55,17 @@ export interface SchedulerConfig {
   source: SchedulerSource;
   target: string;
   playstoreMode: 'auto' | 'appId' | 'search';
+  playstoreSort: PlayStoreSort;
   minRating: number;
   maxRating: number;
   lang: string;
   country: string;
   redditSubreddits: string;
-  redditSort: 'relevance' | 'hot' | 'top' | 'new' | 'comments';
-  redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
+  redditSort: RedditSort;
+  redditTimeFilter: RedditTimeFilter;
+  threadsSort: ThreadsSort;
+  xSort: XSort;
+  xTimeFilter: XTimeFilter;
   maxItems: number;
   skipExisting: boolean;
   earlyStopOnDuplicates: boolean;
@@ -95,6 +106,7 @@ export type UpdateSchedulerInput = Partial<
     | 'source'
     | 'target'
     | 'playstoreMode'
+    | 'playstoreSort'
     | 'minRating'
     | 'maxRating'
     | 'lang'
@@ -102,6 +114,9 @@ export type UpdateSchedulerInput = Partial<
     | 'redditSubreddits'
     | 'redditSort'
     | 'redditTimeFilter'
+    | 'threadsSort'
+    | 'xSort'
+    | 'xTimeFilter'
     | 'maxItems'
     | 'skipExisting'
     | 'earlyStopOnDuplicates'
@@ -186,6 +201,7 @@ export interface PlayStoreRunInput {
   source: 'playstore';
   target: string;
   mode?: 'auto' | 'appId' | 'search';
+  sort?: PlayStoreSort;
   lang?: string;
   country?: string;
   minRating?: number;
@@ -200,21 +216,35 @@ export interface RedditRunInput {
   source: 'reddit';
   subreddits?: string;
   keywords?: string;
-  sort?: 'relevance' | 'hot' | 'top' | 'new' | 'comments';
-  timeFilter?: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
+  sort?: RedditSort;
+  timeFilter?: RedditTimeFilter;
   maxItems?: number;
   skipExisting?: boolean;
   earlyStopOnDuplicates?: boolean;
 }
 
-export interface SocialRunInput {
-  source: SocialPlatform;
+export interface ThreadsRunInput {
+  source: 'threads';
   keyword: string;
+  sort?: ThreadsSort;
   maxItems?: number;
   headless?: boolean;
   skipExisting?: boolean;
   earlyStopOnDuplicates?: boolean;
 }
+
+export interface XRunInput {
+  source: 'x';
+  keyword: string;
+  sort?: XSort;
+  timeFilter?: XTimeFilter;
+  maxItems?: number;
+  headless?: boolean;
+  skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
+}
+
+export type SocialRunInput = ThreadsRunInput | XRunInput;
 
 export type RunJobPayload = PlayStoreRunInput | RedditRunInput | SocialRunInput;
 

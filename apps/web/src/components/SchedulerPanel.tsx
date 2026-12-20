@@ -9,10 +9,16 @@ import {
 } from 'lucide-react';
 import {
   updateScheduler,
+  type PlayStoreSort,
+  type RedditSort,
+  type RedditTimeFilter,
   type SchedulerConfig,
   type SchedulerSource,
   type SchedulerStatePayload,
+  type ThreadsSort,
   type UpdateSchedulerInput,
+  type XSort,
+  type XTimeFilter,
 } from '../lib/api';
 import { NeoBadge, NeoButton, NeoCard, NeoToggle } from './ui';
 
@@ -57,13 +63,17 @@ interface SchedulerDraft {
   source: SchedulerSource;
   target: string;
   playstoreMode: 'auto' | 'appId' | 'search';
+  playstoreSort: PlayStoreSort;
   minRating: number;
   maxRating: number;
   lang: string;
   country: string;
   redditSubreddits: string;
-  redditSort: 'relevance' | 'hot' | 'top' | 'new' | 'comments';
-  redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
+  redditSort: RedditSort;
+  redditTimeFilter: RedditTimeFilter;
+  threadsSort: ThreadsSort;
+  xSort: XSort;
+  xTimeFilter: XTimeFilter;
   maxItems: number;
   skipExisting: boolean;
   earlyStopOnDuplicates: boolean;
@@ -79,6 +89,7 @@ function configToDraft(cfg: SchedulerConfig): SchedulerDraft {
     source: cfg.source,
     target: cfg.target,
     playstoreMode: cfg.playstoreMode,
+    playstoreSort: cfg.playstoreSort ?? 'newest',
     minRating: cfg.minRating,
     maxRating: cfg.maxRating,
     lang: cfg.lang,
@@ -86,6 +97,9 @@ function configToDraft(cfg: SchedulerConfig): SchedulerDraft {
     redditSubreddits: cfg.redditSubreddits,
     redditSort: cfg.redditSort,
     redditTimeFilter: cfg.redditTimeFilter,
+    threadsSort: cfg.threadsSort ?? 'recent',
+    xSort: cfg.xSort ?? 'latest',
+    xTimeFilter: cfg.xTimeFilter ?? 'all',
     maxItems: cfg.maxItems,
     skipExisting: cfg.skipExisting ?? true,
     earlyStopOnDuplicates: cfg.earlyStopOnDuplicates ?? true,
@@ -101,6 +115,7 @@ const INITIAL_DRAFT: SchedulerDraft = {
   source: 'playstore',
   target: 'aplikasi kasir umkm',
   playstoreMode: 'auto',
+  playstoreSort: 'newest',
   minRating: 1,
   maxRating: 3,
   lang: 'id',
@@ -108,6 +123,9 @@ const INITIAL_DRAFT: SchedulerDraft = {
   redditSubreddits: 'indonesia,androidapps,apps,saas',
   redditSort: 'new',
   redditTimeFilter: 'week',
+  threadsSort: 'recent',
+  xSort: 'latest',
+  xTimeFilter: 'all',
   maxItems: 50,
   skipExisting: true,
   earlyStopOnDuplicates: true,
@@ -134,6 +152,11 @@ export function SchedulerPanel({
   }, [schedulerState]);
 
   const isSocialSource = draft.source === 'threads' || draft.source === 'x';
+  const isDraftChronologicalSort =
+    (draft.source === 'playstore' && draft.playstoreSort === 'newest') ||
+    (draft.source === 'reddit' && draft.redditSort === 'new') ||
+    (draft.source === 'threads' && draft.threadsSort === 'recent') ||
+    (draft.source === 'x' && draft.xSort === 'latest');
   const presetValue =
     CRON_PRESETS.find((p) => p.value === draft.cronExpression.trim())?.value ?? 'custom';
 
@@ -173,6 +196,7 @@ export function SchedulerPanel({
       source: merged.source,
       target: merged.target.trim(),
       playstoreMode: merged.playstoreMode,
+      playstoreSort: merged.playstoreSort,
       minRating: merged.minRating,
       maxRating: merged.maxRating,
       lang: merged.lang,
@@ -180,6 +204,9 @@ export function SchedulerPanel({
       redditSubreddits: merged.redditSubreddits.trim(),
       redditSort: merged.redditSort,
       redditTimeFilter: merged.redditTimeFilter,
+      threadsSort: merged.threadsSort,
+      xSort: merged.xSort,
+      xTimeFilter: merged.xTimeFilter,
       maxItems: Math.max(1, Math.min(upperMax, Math.trunc(merged.maxItems) || 50)),
       skipExisting: merged.skipExisting,
       earlyStopOnDuplicates: merged.earlyStopOnDuplicates,
@@ -449,24 +476,190 @@ export function SchedulerPanel({
             </div>
 
             {draft.source === 'reddit' ? (
+              <div className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="scheduler-reddit-communities"
+                    className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                  >
+                    Komunitas Reddit (pisahkan koma)
+                  </label>
+                  <input
+                    id="scheduler-reddit-communities"
+                    name="redditSubreddits"
+                    type="text"
+                    value={draft.redditSubreddits}
+                    onChange={(e) =>
+                      setDraft((prev) => ({ ...prev, redditSubreddits: e.target.value }))
+                    }
+                    placeholder="indonesia,androidapps,apps,saas"
+                    className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-3 py-2 font-mono text-xs text-[#F2EFE9] placeholder-[#A6A4B0] outline-none focus:border-[#5ED3C6]"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label
+                      htmlFor="scheduler-reddit-sort"
+                      className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                    >
+                      Sort Reddit
+                    </label>
+                    <select
+                      id="scheduler-reddit-sort"
+                      name="redditSort"
+                      value={draft.redditSort}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          redditSort: e.target.value as RedditSort,
+                        }));
+                        setFeedback(null);
+                      }}
+                      className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#5ED3C6]"
+                    >
+                      <option value="new">New</option>
+                      <option value="relevance">Relevance</option>
+                      <option value="top">Top</option>
+                      <option value="hot">Hot</option>
+                      <option value="comments">Comments</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="scheduler-reddit-time"
+                      className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                    >
+                      Rentang Waktu
+                    </label>
+                    <select
+                      id="scheduler-reddit-time"
+                      name="redditTimeFilter"
+                      value={draft.redditTimeFilter}
+                      onChange={(e) => {
+                        setDraft((prev) => ({
+                          ...prev,
+                          redditTimeFilter: e.target.value as RedditTimeFilter,
+                        }));
+                        setFeedback(null);
+                      }}
+                      className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#5ED3C6]"
+                    >
+                      <option value="hour">1 Jam</option>
+                      <option value="day">24 Jam</option>
+                      <option value="week">1 Minggu</option>
+                      <option value="month">1 Bulan</option>
+                      <option value="year">1 Tahun</option>
+                      <option value="all">Semua</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+
+            {draft.source === 'playstore' ? (
               <div>
                 <label
-                  htmlFor="scheduler-reddit-communities"
+                  htmlFor="scheduler-ps-sort"
                   className="mb-1 block text-xs font-bold text-[#A6A4B0]"
                 >
-                  Komunitas Reddit (pisahkan koma)
+                  Urutan Ulasan
                 </label>
-                <input
-                  id="scheduler-reddit-communities"
-                  name="redditSubreddits"
-                  type="text"
-                  value={draft.redditSubreddits}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, redditSubreddits: e.target.value }))
-                  }
-                  placeholder="indonesia,androidapps,apps,saas"
-                  className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-3 py-2 font-mono text-xs text-[#F2EFE9] placeholder-[#A6A4B0] outline-none focus:border-[#5ED3C6]"
-                />
+                <select
+                  id="scheduler-ps-sort"
+                  name="playstoreSort"
+                  value={draft.playstoreSort}
+                  onChange={(e) => {
+                    setDraft((prev) => ({
+                      ...prev,
+                      playstoreSort: e.target.value as PlayStoreSort,
+                    }));
+                    setFeedback(null);
+                  }}
+                  className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#5ED3C6]"
+                >
+                  <option value="newest">Terbaru</option>
+                  <option value="helpfulness">Paling Membantu (Relevan)</option>
+                  <option value="rating">Berdasarkan Rating</option>
+                </select>
+              </div>
+            ) : draft.source === 'threads' ? (
+              <div>
+                <label
+                  htmlFor="scheduler-threads-sort"
+                  className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                >
+                  Sort Threads
+                </label>
+                <select
+                  id="scheduler-threads-sort"
+                  name="threadsSort"
+                  value={draft.threadsSort}
+                  onChange={(e) => {
+                    setDraft((prev) => ({
+                      ...prev,
+                      threadsSort: e.target.value as ThreadsSort,
+                    }));
+                    setFeedback(null);
+                  }}
+                  className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#5ED3C6]"
+                >
+                  <option value="recent">Terbaru (Recent)</option>
+                  <option value="top">Populer / Relevan (Top)</option>
+                </select>
+              </div>
+            ) : draft.source === 'x' ? (
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label
+                    htmlFor="scheduler-x-sort"
+                    className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                  >
+                    Sort X
+                  </label>
+                  <select
+                    id="scheduler-x-sort"
+                    name="xSort"
+                    value={draft.xSort}
+                    onChange={(e) => {
+                      setDraft((prev) => ({
+                        ...prev,
+                        xSort: e.target.value as XSort,
+                      }));
+                      setFeedback(null);
+                    }}
+                    className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#5ED3C6]"
+                  >
+                    <option value="latest">Terbaru (Latest)</option>
+                    <option value="top">Populer / Relevan (Top)</option>
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="scheduler-x-time"
+                    className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                  >
+                    Rentang Waktu X
+                  </label>
+                  <select
+                    id="scheduler-x-time"
+                    name="xTimeFilter"
+                    value={draft.xTimeFilter}
+                    onChange={(e) => {
+                      setDraft((prev) => ({
+                        ...prev,
+                        xTimeFilter: e.target.value as XTimeFilter,
+                      }));
+                      setFeedback(null);
+                    }}
+                    className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#5ED3C6]"
+                  >
+                    <option value="all">Semua</option>
+                    <option value="day">24 Jam Terakhir</option>
+                    <option value="week">7 Hari Terakhir</option>
+                    <option value="month">30 Hari Terakhir</option>
+                    <option value="year">1 Tahun Terakhir</option>
+                  </select>
+                </div>
               </div>
             ) : null}
 
@@ -555,7 +748,11 @@ export function SchedulerPanel({
                     setFeedback(null);
                   }}
                   label="Berhenti Cepat Saat Duplikat"
-                  description="Hentikan scroll jika ketemu 12 data lama berturut-turut"
+                  description={
+                    isDraftChronologicalSort
+                      ? 'Hentikan scroll jika ketemu 12 data lama berturut-turut'
+                      : 'Catatan: otomatis diabaikan saat sort non-kronologis aktif (hanya berlaku pada urutan terbaru)'
+                  }
                   accent="yellow"
                 />
               </div>

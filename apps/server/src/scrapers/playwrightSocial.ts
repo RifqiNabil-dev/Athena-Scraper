@@ -14,6 +14,16 @@ import {
 
 export type SocialPlatform = 'threads' | 'x';
 export type SocialLoginPlatform = SocialPlatform | 'reddit';
+export type ThreadsSort = 'recent' | 'top';
+export type XSort = 'latest' | 'top';
+export type SocialSort = ThreadsSort | XSort;
+export type XTimeFilter = 'all' | 'day' | 'week' | 'month' | 'year';
+
+export interface PlatformSearchUrlOptions {
+  sort?: SocialSort;
+  timeFilter?: XTimeFilter;
+  now?: Date;
+}
 
 export const SOCIAL_MAX_ITEMS_CAP = 50;
 export const DEFAULT_SOCIAL_MAX_ITEMS = 30;
@@ -31,6 +41,8 @@ export interface SocialProfileStatus {
 export interface SocialScrapeOptions {
   platform: SocialPlatform;
   keyword: string;
+  sort?: SocialSort;
+  timeFilter?: XTimeFilter;
   maxItems?: number;
   headless?: boolean;
   minScrollDelayMs?: number;
@@ -154,11 +166,61 @@ function getPlatformLoginUrl(platform: SocialLoginPlatform, overrideUrl?: string
   return process.env.X_LOGIN_URL || `${getPlatformBaseUrl('x')}/i/flow/login`;
 }
 
-function getPlatformSearchUrl(platform: SocialPlatform, keyword: string): string {
-  const encoded = encodeURIComponent(keyword);
+const X_TIME_FILTER_DAYS: Record<Exclude<XTimeFilter, 'all'>, number> = {
+  day: 1,
+  week: 7,
+  month: 30,
+  year: 365,
+};
+
+function formatLocalYyyyMmDd(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function getPlatformSearchUrl(
+  platform: SocialPlatform,
+  keyword: string,
+  options?: PlatformSearchUrlOptions
+): string {
+  const cleanKeyword = keyword.trim();
   const base = getPlatformBaseUrl(platform);
+
   if (platform === 'threads') {
+    const effectiveSort: ThreadsSort = options?.sort === 'top' ? 'top' : 'recent';
+    const encoded = encodeURIComponent(cleanKeyword);
+    if (effectiveSort === 'top') {
+      return `${base}/search?q=${encoded}&serp_type=default`;
+    }
     return `${base}/search?q=${encoded}&serp_type=default&filter=recent`;
+  }
+
+  const effectiveSort: XSort = options?.sort === 'top' ? 'top' : 'latest';
+  const timeFilter: XTimeFilter =
+    options?.timeFilter === 'day' ||
+    options?.timeFilter === 'week' ||
+    options?.timeFilter === 'month' ||
+    options?.timeFilter === 'year'
+      ? options.timeFilter
+      : 'all';
+
+  let effectiveQuery = cleanKeyword;
+  if (
+    timeFilter !== 'all' &&
+    cleanKeyword.length > 0 &&
+    !/\b(?:since|until):/i.test(cleanKeyword)
+  ) {
+    const baseNow = options?.now ? new Date(options.now.getTime()) : new Date();
+    baseNow.setDate(baseNow.getDate() - X_TIME_FILTER_DAYS[timeFilter]);
+    const yyyyMmDd = formatLocalYyyyMmDd(baseNow);
+    effectiveQuery = `${cleanKeyword} since:${yyyyMmDd}`;
+  }
+
+  const encoded = encodeURIComponent(effectiveQuery);
+  if (effectiveSort === 'top') {
+    return `${base}/search?q=${encoded}&src=typed_query`;
   }
   return `${base}/search?q=${encoded}&src=typed_query&f=live`;
 }
@@ -1280,12 +1342,33 @@ export async function scrapeSocial(
 
   const requestedMax = options.maxItems;
   const maxItems = clampSocialMaxItems(requestedMax);
+  const effectiveSort: SocialSort =
+    platform === 'threads'
+      ? options.sort === 'top'
+        ? 'top'
+        : 'recent'
+      : options.sort === 'top'
+        ? 'top'
+        : 'latest';
+  const effectiveTimeFilter: XTimeFilter =
+    platform === 'x' &&
+    (options.timeFilter === 'day' ||
+      options.timeFilter === 'week' ||
+      options.timeFilter === 'month' ||
+      options.timeFilter === 'year' ||
+      options.timeFilter === 'all')
+      ? options.timeFilter
+      : 'all';
   const existingIds = options.existingIds;
   const dedupeStats = options.dedupeStats;
-  const earlyStopDuplicates =
+  const configuredEarlyStopDuplicates =
     options.earlyStopDuplicates !== undefined && Number.isFinite(options.earlyStopDuplicates)
       ? Math.max(0, Math.trunc(options.earlyStopDuplicates))
       : DEFAULT_EARLY_STOP_DUPLICATES;
+  const isChronologicalSort =
+    (platform === 'threads' && effectiveSort === 'recent') ||
+    (platform === 'x' && effectiveSort === 'latest');
+  const earlyStopDuplicates = isChronologicalSort ? configuredEarlyStopDuplicates : 0;
   const headless = options.headless ?? env.PLAYWRIGHT_HEADLESS;
   const minScrollDelayMs = Math.max(
     500,
@@ -1321,10 +1404,20 @@ export async function scrapeSocial(
         throw new SocialNotLoggedInError(platform, msg);
       }
 
+      const timeFilterSuffix =
+        platform === 'x' && effectiveTimeFilter !== 'all'
+          ? `, timeFilter=${effectiveTimeFilter}`
+          : '';
       log(
-        `[${platform}] Memulai scrape ${label} (keyword="${cleanKeyword}", maxItems=${maxItems}, headless=${headless})...`,
+        `[${platform}] Memulai scrape ${label} (keyword="${cleanKeyword}", sort=${effectiveSort}${timeFilterSuffix}, maxItems=${maxItems}, headless=${headless})...`,
         'info'
       );
+      if (configuredEarlyStopDuplicates > 0 && !isChronologicalSort) {
+        log(
+          `[${platform}] Catatan: earlyStopDuplicates=${configuredEarlyStopDuplicates} dinonaktifkan karena sort=${effectiveSort} (non-kronologis); post lama tetap dilewati sambil lanjut scroll.`,
+          'info'
+        );
+      }
 
       let context: BrowserContext | null = null;
       let page: Page | null = null;
@@ -1387,7 +1480,10 @@ export async function scrapeSocial(
 
         page.on('response', responseHandler);
 
-        const searchUrl = getPlatformSearchUrl(platform, cleanKeyword);
+        const searchUrl = getPlatformSearchUrl(platform, cleanKeyword, {
+          sort: effectiveSort,
+          timeFilter: effectiveTimeFilter,
+        });
         log(`[${platform}] Membuka halaman pencarian: ${searchUrl}`, 'info');
         const activePage = page;
         await withNetworkRetry(

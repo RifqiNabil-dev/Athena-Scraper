@@ -12,7 +12,13 @@ import {
 import { env } from '../config/env.js';
 import { ensureDataDirs, paths } from '../config/paths.js';
 import { db, rawPosts } from '../db/index.js';
-import { SOCIAL_MAX_ITEMS_CAP } from '../scrapers/playwrightSocial.js';
+import { type PlayStoreSort } from '../scrapers/playstore.js';
+import {
+  SOCIAL_MAX_ITEMS_CAP,
+  type ThreadsSort,
+  type XSort,
+  type XTimeFilter,
+} from '../scrapers/playwrightSocial.js';
 import { buildRedditSearchQuery, parseSubreddits } from '../scrapers/reddit.js';
 import { getBrowserLockState, type BrowserLockState } from './browserLock.js';
 import {
@@ -31,6 +37,7 @@ export interface SchedulerConfig {
   source: SchedulerSource;
   target: string;
   playstoreMode: 'auto' | 'appId' | 'search';
+  playstoreSort: PlayStoreSort;
   minRating: number;
   maxRating: number;
   lang: string;
@@ -38,6 +45,9 @@ export interface SchedulerConfig {
   redditSubreddits: string;
   redditSort: 'relevance' | 'hot' | 'top' | 'new' | 'comments';
   redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
+  threadsSort: ThreadsSort;
+  xSort: XSort;
+  xTimeFilter: XTimeFilter;
   maxItems: number;
   skipExisting: boolean;
   earlyStopOnDuplicates: boolean;
@@ -101,6 +111,7 @@ export function createDefaultSchedulerConfig(): SchedulerConfig {
     source: 'playstore',
     target: 'aplikasi kasir umkm',
     playstoreMode: 'auto',
+    playstoreSort: 'newest',
     minRating: 1,
     maxRating: 3,
     lang: 'id',
@@ -108,6 +119,9 @@ export function createDefaultSchedulerConfig(): SchedulerConfig {
     redditSubreddits: 'indonesia,androidapps,apps,saas',
     redditSort: 'new',
     redditTimeFilter: 'week',
+    threadsSort: 'recent',
+    xSort: 'latest',
+    xTimeFilter: 'all',
     maxItems: 50,
     skipExisting: true,
     earlyStopOnDuplicates: true,
@@ -129,6 +143,7 @@ const schedulerEditableSchema = z.object({
   source: z.enum(['playstore', 'reddit', 'threads', 'x']),
   target: z.string().trim(),
   playstoreMode: z.enum(['auto', 'appId', 'search']),
+  playstoreSort: z.enum(['newest', 'helpfulness', 'rating']),
   minRating: z.coerce.number().int().min(1).max(5),
   maxRating: z.coerce.number().int().min(1).max(5),
   lang: z.string().trim().min(2).max(10),
@@ -136,6 +151,9 @@ const schedulerEditableSchema = z.object({
   redditSubreddits: z.string().trim(),
   redditSort: z.enum(['relevance', 'hot', 'top', 'new', 'comments']),
   redditTimeFilter: z.enum(['hour', 'day', 'week', 'month', 'year', 'all']),
+  threadsSort: z.enum(['recent', 'top']),
+  xSort: z.enum(['latest', 'top']),
+  xTimeFilter: z.enum(['all', 'day', 'week', 'month', 'year']),
   maxItems: z.coerce.number().int().min(1).max(500),
   skipExisting: z.boolean(),
   earlyStopOnDuplicates: z.boolean(),
@@ -256,7 +274,40 @@ function loadConfigFromDisk(): SchedulerConfig {
       migratedEarlyStopOnDuplicates = true;
     }
 
+    let migratedSortFields = false;
+    if (
+      diskCandidate.playstoreSort !== 'newest' &&
+      diskCandidate.playstoreSort !== 'helpfulness' &&
+      diskCandidate.playstoreSort !== 'rating'
+    ) {
+      diskCandidate.playstoreSort = defaults.playstoreSort;
+      migratedSortFields = true;
+    }
+    if (diskCandidate.threadsSort !== 'recent' && diskCandidate.threadsSort !== 'top') {
+      diskCandidate.threadsSort = defaults.threadsSort;
+      migratedSortFields = true;
+    }
+    if (diskCandidate.xSort !== 'latest' && diskCandidate.xSort !== 'top') {
+      diskCandidate.xSort = defaults.xSort;
+      migratedSortFields = true;
+    }
+    if (
+      diskCandidate.xTimeFilter !== 'all' &&
+      diskCandidate.xTimeFilter !== 'day' &&
+      diskCandidate.xTimeFilter !== 'week' &&
+      diskCandidate.xTimeFilter !== 'month' &&
+      diskCandidate.xTimeFilter !== 'year'
+    ) {
+      diskCandidate.xTimeFilter = defaults.xTimeFilter;
+      migratedSortFields = true;
+    }
+
     const patchParsed = schedulerPatchSchema.safeParse(diskCandidate);
+    const definedPatchData = patchParsed.success
+      ? Object.fromEntries(
+          Object.entries(patchParsed.data).filter(([, value]) => value !== undefined)
+        )
+      : {};
     const mergedEditable = {
       enabled: defaults.enabled,
       cronExpression: defaults.cronExpression,
@@ -264,6 +315,7 @@ function loadConfigFromDisk(): SchedulerConfig {
       source: defaults.source,
       target: defaults.target,
       playstoreMode: defaults.playstoreMode,
+      playstoreSort: defaults.playstoreSort,
       minRating: defaults.minRating,
       maxRating: defaults.maxRating,
       lang: defaults.lang,
@@ -271,12 +323,15 @@ function loadConfigFromDisk(): SchedulerConfig {
       redditSubreddits: defaults.redditSubreddits,
       redditSort: defaults.redditSort,
       redditTimeFilter: defaults.redditTimeFilter,
+      threadsSort: defaults.threadsSort,
+      xSort: defaults.xSort,
+      xTimeFilter: defaults.xTimeFilter,
       maxItems: defaults.maxItems,
       skipExisting: defaults.skipExisting,
       earlyStopOnDuplicates: defaults.earlyStopOnDuplicates,
       autoAnalyze: defaults.autoAnalyze,
       analyzeLimit: defaults.analyzeLimit,
-      ...(patchParsed.success ? patchParsed.data : {}),
+      ...definedPatchData,
     };
 
     const validated = schedulerFullEditableSchema.safeParse(mergedEditable);
@@ -287,6 +342,7 @@ function loadConfigFromDisk(): SchedulerConfig {
       source: defaults.source,
       target: defaults.target,
       playstoreMode: defaults.playstoreMode,
+      playstoreSort: defaults.playstoreSort,
       minRating: defaults.minRating,
       maxRating: defaults.maxRating,
       lang: defaults.lang,
@@ -294,6 +350,9 @@ function loadConfigFromDisk(): SchedulerConfig {
       redditSubreddits: defaults.redditSubreddits,
       redditSort: defaults.redditSort,
       redditTimeFilter: defaults.redditTimeFilter,
+      threadsSort: defaults.threadsSort,
+      xSort: defaults.xSort,
+      xTimeFilter: defaults.xTimeFilter,
       maxItems: defaults.maxItems,
       skipExisting: defaults.skipExisting,
       earlyStopOnDuplicates: defaults.earlyStopOnDuplicates,
@@ -336,7 +395,8 @@ function loadConfigFromDisk(): SchedulerConfig {
       rawStatus === 'running' ||
       migratedAnalyzeLimit ||
       migratedSkipExisting ||
-      migratedEarlyStopOnDuplicates
+      migratedEarlyStopOnDuplicates ||
+      migratedSortFields
     ) {
       writeConfigToDisk(restored);
     }
@@ -414,6 +474,7 @@ function buildRunJobInputFromConfig(config: SchedulerConfig): RunJobInput {
       source: 'playstore',
       target: config.target.trim(),
       mode: config.playstoreMode,
+      sort: config.playstoreSort,
       lang: config.lang,
       country: config.country,
       minRating: config.minRating,
@@ -424,10 +485,24 @@ function buildRunJobInputFromConfig(config: SchedulerConfig): RunJobInput {
     };
   }
 
-  if (config.source === 'threads' || config.source === 'x') {
+  if (config.source === 'threads') {
     return {
-      source: config.source,
+      source: 'threads',
       keyword: config.target.trim(),
+      sort: config.threadsSort,
+      maxItems: Math.min(SOCIAL_MAX_ITEMS_CAP, config.maxItems),
+      headless: env.PLAYWRIGHT_HEADLESS,
+      skipExisting: config.skipExisting,
+      earlyStopOnDuplicates: config.earlyStopOnDuplicates,
+    };
+  }
+
+  if (config.source === 'x') {
+    return {
+      source: 'x',
+      keyword: config.target.trim(),
+      sort: config.xSort,
+      timeFilter: config.xTimeFilter,
       maxItems: Math.min(SOCIAL_MAX_ITEMS_CAP, config.maxItems),
       headless: env.PLAYWRIGHT_HEADLESS,
       skipExisting: config.skipExisting,
@@ -510,6 +585,10 @@ export function updateSchedulerConfig(input: unknown): SchedulerState {
     );
   }
 
+  const definedPatchData = Object.fromEntries(
+    Object.entries(parsedPatch.data).filter(([, value]) => value !== undefined)
+  );
+
   const mergedEditable = {
     enabled: current.enabled,
     cronExpression: current.cronExpression,
@@ -517,6 +596,7 @@ export function updateSchedulerConfig(input: unknown): SchedulerState {
     source: current.source,
     target: current.target,
     playstoreMode: current.playstoreMode,
+    playstoreSort: current.playstoreSort,
     minRating: current.minRating,
     maxRating: current.maxRating,
     lang: current.lang,
@@ -524,12 +604,15 @@ export function updateSchedulerConfig(input: unknown): SchedulerState {
     redditSubreddits: current.redditSubreddits,
     redditSort: current.redditSort,
     redditTimeFilter: current.redditTimeFilter,
+    threadsSort: current.threadsSort,
+    xSort: current.xSort,
+    xTimeFilter: current.xTimeFilter,
     maxItems: current.maxItems,
     skipExisting: current.skipExisting,
     earlyStopOnDuplicates: current.earlyStopOnDuplicates,
     autoAnalyze: current.autoAnalyze,
     analyzeLimit: current.analyzeLimit,
-    ...parsedPatch.data,
+    ...definedPatchData,
   };
 
   const validated = schedulerFullEditableSchema.safeParse(mergedEditable);

@@ -25,10 +25,14 @@ import {
   type AnalysisImportIssue,
   type AnalyzeStatusPayload,
   type ImportAnalysisSummary,
+  type PlayStoreSort,
   type SchedulerStatePayload,
   type SocialLoginPlatform,
   type SocialPlatform,
   type SocialStatusPayload,
+  type ThreadsSort,
+  type XSort,
+  type XTimeFilter,
 } from '../lib/api';
 import { LiveLogsPanel } from './LiveLogsPanel';
 import { SchedulerPanel } from './SchedulerPanel';
@@ -93,6 +97,7 @@ export function ScrapeConsoleTab({
   const [source, setSource] = useState<ScraperSource>('playstore');
   const [psTarget, setPsTarget] = useState('');
   const [psMode, setPsMode] = useState<'auto' | 'appId' | 'search'>('auto');
+  const [psSort, setPsSort] = useState<PlayStoreSort>('newest');
   const [minRating, setMinRating] = useState(1);
   const [maxRating, setMaxRating] = useState(3);
   const [psLang, setPsLang] = useState('id');
@@ -102,6 +107,9 @@ export function ScrapeConsoleTab({
   const [redditSort, setRedditSort] = useState<'new' | 'relevance' | 'top' | 'hot' | 'comments'>('new');
   const [redditTime, setRedditTime] = useState<'hour' | 'day' | 'week' | 'month' | 'year' | 'all'>('year');
   const [socialKeyword, setSocialKeyword] = useState('');
+  const [threadsSort, setThreadsSort] = useState<ThreadsSort>('recent');
+  const [xSort, setXSort] = useState<XSort>('latest');
+  const [xTimeFilter, setXTimeFilter] = useState<XTimeFilter>('all');
   const [socialHeadless, setSocialHeadless] = useState(true);
   const [copiedSocialCmd, setCopiedSocialCmd] = useState<SocialLoginPlatform | null>(null);
   const [maxItems, setMaxItems] = useState(50);
@@ -154,6 +162,19 @@ export function ScrapeConsoleTab({
   const redditProfile = socialStatus?.profiles?.reddit ?? socialStatus?.reddit ?? null;
   const redditReady = Boolean(redditProfile?.initialized);
   const activeSocialProfile = source === 'threads' ? threadsProfile : source === 'x' ? xProfile : null;
+  const activeSortValue =
+    source === 'playstore'
+      ? psSort
+      : source === 'reddit'
+        ? redditSort
+        : source === 'threads'
+          ? threadsSort
+          : xSort;
+  const isChronologicalSort =
+    (source === 'playstore' && psSort === 'newest') ||
+    (source === 'reddit' && redditSort === 'new') ||
+    (source === 'threads' && threadsSort === 'recent') ||
+    (source === 'x' && xSort === 'latest');
 
   const handleSelectSource = (nextSource: ScraperSource) => {
     setSource(nextSource);
@@ -212,13 +233,14 @@ export function ScrapeConsoleTab({
     setScraping(true);
     try {
       const clampedSocialMax = Math.max(1, Math.min(socialCap, Math.trunc(maxItems) || 30));
-      const effectiveEarlyStop = skipExisting ? earlyStopOnDuplicates : false;
+      const effectiveEarlyStop = skipExisting && isChronologicalSort ? earlyStopOnDuplicates : false;
       const payload =
         source === 'playstore'
           ? {
               source: 'playstore' as const,
               target: psTarget.trim(),
               mode: psMode,
+              sort: psSort,
               minRating,
               maxRating,
               lang: psLang,
@@ -227,25 +249,37 @@ export function ScrapeConsoleTab({
               skipExisting,
               earlyStopOnDuplicates: effectiveEarlyStop,
             }
-          : source === 'threads' || source === 'x'
+          : source === 'threads'
             ? {
-                source,
+                source: 'threads' as const,
                 keyword: socialKeyword.trim(),
+                sort: threadsSort,
                 maxItems: clampedSocialMax,
                 headless: socialHeadless,
                 skipExisting,
                 earlyStopOnDuplicates: effectiveEarlyStop,
               }
-            : {
-                source: 'reddit' as const,
-                subreddits: redditSubreddits.trim() || undefined,
-                keywords: redditKeywords.trim() || undefined,
-                sort: redditSort,
-                timeFilter: redditTime,
-                maxItems,
-                skipExisting,
-                earlyStopOnDuplicates: effectiveEarlyStop,
-              };
+            : source === 'x'
+              ? {
+                  source: 'x' as const,
+                  keyword: socialKeyword.trim(),
+                  sort: xSort,
+                  timeFilter: xTimeFilter,
+                  maxItems: clampedSocialMax,
+                  headless: socialHeadless,
+                  skipExisting,
+                  earlyStopOnDuplicates: effectiveEarlyStop,
+                }
+              : {
+                  source: 'reddit' as const,
+                  subreddits: redditSubreddits.trim() || undefined,
+                  keywords: redditKeywords.trim() || undefined,
+                  sort: redditSort,
+                  timeFilter: redditTime,
+                  maxItems,
+                  skipExisting,
+                  earlyStopOnDuplicates: effectiveEarlyStop,
+                };
 
       const res = await runScrapeJob(payload);
       setScrapeFeedback({
@@ -454,7 +488,7 @@ export function ScrapeConsoleTab({
                   />
                 </div>
 
-                <div className="grid grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <label
                       htmlFor="ps-mode"
@@ -471,6 +505,24 @@ export function ScrapeConsoleTab({
                       <option value="auto">Auto</option>
                       <option value="appId">App ID</option>
                       <option value="search">Search</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="ps-sort"
+                      className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                    >
+                      Urutan Ulasan
+                    </label>
+                    <select
+                      id="ps-sort"
+                      value={psSort}
+                      onChange={(e) => setPsSort(e.target.value as PlayStoreSort)}
+                      className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#F4D35E]"
+                    >
+                      <option value="newest">Terbaru</option>
+                      <option value="helpfulness">Paling Membantu (Relevan)</option>
+                      <option value="rating">Berdasarkan Rating</option>
                     </select>
                   </div>
                   <div>
@@ -823,6 +875,75 @@ export function ScrapeConsoleTab({
                   />
                 </div>
 
+                {/* Platform-specific Sort & Time Filter */}
+                {source === 'threads' ? (
+                  <div>
+                    <label
+                      htmlFor="threads-sort"
+                      className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                    >
+                      Sort
+                    </label>
+                    <select
+                      id="threads-sort"
+                      value={threadsSort}
+                      onChange={(e) => setThreadsSort(e.target.value as ThreadsSort)}
+                      className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#F4D35E]"
+                    >
+                      <option value="recent">Terbaru (Recent)</option>
+                      <option value="top">Populer / Relevan (Top)</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="x-sort"
+                          className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                        >
+                          Sort
+                        </label>
+                        <select
+                          id="x-sort"
+                          value={xSort}
+                          onChange={(e) => setXSort(e.target.value as XSort)}
+                          className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#F4D35E]"
+                        >
+                          <option value="latest">Terbaru (Latest)</option>
+                          <option value="top">Populer / Relevan (Top)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="x-time-filter"
+                          className="mb-1 block text-xs font-bold text-[#A6A4B0]"
+                        >
+                          Rentang Waktu
+                        </label>
+                        <select
+                          id="x-time-filter"
+                          value={xTimeFilter}
+                          onChange={(e) => setXTimeFilter(e.target.value as XTimeFilter)}
+                          aria-describedby="x-time-filter-help"
+                          className="w-full rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-2.5 py-2 text-xs font-bold text-[#F2EFE9] outline-none focus:border-[#F4D35E]"
+                        >
+                          <option value="all">Semua</option>
+                          <option value="day">24 Jam Terakhir</option>
+                          <option value="week">7 Hari Terakhir</option>
+                          <option value="month">30 Hari Terakhir</option>
+                          <option value="year">1 Tahun Terakhir</option>
+                        </select>
+                      </div>
+                    </div>
+                    <p id="x-time-filter-help" className="text-[11px] text-[#A6A4B0]">
+                      Rentang waktu menggunakan operator{' '}
+                      <code className="font-mono text-[#F4D35E]">since:YYYY-MM-DD</code> otomatis
+                      pada pencarian X.
+                    </p>
+                  </div>
+                )}
+
                 {/* Headless Toggle */}
                 <div className="rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2.5">
                   <NeoToggle
@@ -876,11 +997,15 @@ export function ScrapeConsoleTab({
               <div className="border-t border-[#262630] pt-2.5">
                 <NeoToggle
                   id="scrape-early-stop-duplicates"
-                  checked={skipExisting ? earlyStopOnDuplicates : false}
+                  checked={skipExisting && isChronologicalSort ? earlyStopOnDuplicates : false}
                   onChange={setEarlyStopOnDuplicates}
-                  disabled={!skipExisting}
+                  disabled={!skipExisting || !isChronologicalSort}
                   label="Berhenti Cepat Saat Duplikat"
-                  description="Hentikan scroll jika ketemu 12 data lama berturut-turut"
+                  description={
+                    isChronologicalSort
+                      ? 'Hentikan scroll jika ketemu 12 data lama berturut-turut'
+                      : `Otomatis nonaktif pada sort "${activeSortValue}" — early stop hanya berlaku pada urutan terbaru`
+                  }
                   accent="yellow"
                 />
               </div>

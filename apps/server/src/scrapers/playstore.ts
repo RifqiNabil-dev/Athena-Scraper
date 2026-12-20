@@ -6,9 +6,12 @@ import {
   type ScrapeLogger,
 } from './types.js';
 
+export type PlayStoreSort = 'newest' | 'helpfulness' | 'rating';
+
 export interface PlayStoreScrapeOptions {
   target: string;
   mode?: 'auto' | 'appId' | 'search';
+  sort?: PlayStoreSort;
   lang?: string;
   country?: string;
   minRating?: number;
@@ -319,17 +322,34 @@ export async function scrapePlayStore(
   const seenIds = new Set<string>();
   const existingIds = options.existingIds;
   const dedupeStats = options.dedupeStats;
-  const earlyStopDuplicates =
+  const sortMode: PlayStoreSort =
+    options.sort === 'helpfulness' || options.sort === 'rating' || options.sort === 'newest'
+      ? options.sort
+      : 'newest';
+  const configuredEarlyStopDuplicates =
     options.earlyStopDuplicates !== undefined && Number.isFinite(options.earlyStopDuplicates)
       ? Math.max(0, Math.trunc(options.earlyStopDuplicates))
       : DEFAULT_EARLY_STOP_DUPLICATES;
-  const sortNewest = gplay.sort?.NEWEST ?? 2;
+  const isChronologicalSort = sortMode === 'newest';
+  const earlyStopDuplicates = isChronologicalSort ? configuredEarlyStopDuplicates : 0;
+  const resolvedGplaySort =
+    sortMode === 'helpfulness'
+      ? (gplay.sort?.HELPFULNESS ?? 1)
+      : sortMode === 'rating'
+        ? (gplay.sort?.RATING ?? 3)
+        : (gplay.sort?.NEWEST ?? 2);
   const ratingsLabel = Array.from(allowedRatings).sort((a, b) => a - b).join(',');
 
   log(
-    `Scraping Play Store reviews (stars=[${ratingsLabel}], lang=${lang}, country=${country}, maxItems=${maxItems})`,
+    `Scraping Play Store reviews (sort=${sortMode}, stars=[${ratingsLabel}], lang=${lang}, country=${country}, maxItems=${maxItems})`,
     'info'
   );
+  if (configuredEarlyStopDuplicates > 0 && !isChronologicalSort) {
+    log(
+      `[playstore] Catatan: earlyStopDuplicates=${configuredEarlyStopDuplicates} diabaikan karena sort=${sortMode} (non-kronologis); review lama tetap dilewati hingga kuota terpenuhi.`,
+      'info'
+    );
+  }
 
   for (let appIdx = 0; appIdx < apps.length; appIdx += 1) {
     if (results.length >= maxItems) break;
@@ -359,7 +379,7 @@ export async function scrapePlayStore(
             appId: app.appId,
             lang,
             country,
-            sort: sortNewest,
+            sort: resolvedGplaySort,
             num: 150,
             paginate: true,
             nextPaginationToken,

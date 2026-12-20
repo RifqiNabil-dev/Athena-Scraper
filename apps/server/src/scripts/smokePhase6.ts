@@ -21,6 +21,12 @@ interface SchedulerApiResponse {
     timezone: string;
     source: string;
     target: string;
+    playstoreSort: string;
+    redditSort: string;
+    redditTimeFilter: string;
+    threadsSort: string;
+    xSort: string;
+    xTimeFilter: string;
     maxItems: number;
     skipExisting: boolean;
     earlyStopOnDuplicates: boolean;
@@ -250,6 +256,10 @@ async function run(): Promise<void> {
       true,
       'Expected default scheduler earlyStopOnDuplicates=true'
     );
+    assert.equal(initialState.data.playstoreSort, 'newest', 'Expected default playstoreSort=newest');
+    assert.equal(initialState.data.threadsSort, 'recent', 'Expected default threadsSort=recent');
+    assert.equal(initialState.data.xSort, 'latest', 'Expected default xSort=latest');
+    assert.equal(initialState.data.xTimeFilter, 'all', 'Expected default xTimeFilter=all');
     assert.equal(initialState.runtime.taskScheduled, false);
     assert.equal(
       initialState.runtime.configPath,
@@ -257,10 +267,14 @@ async function run(): Promise<void> {
       'Expected safe relative runtime.configPath'
     );
 
-    // Verify legacy scheduler.json with analyzeLimit=100 & missing skipExisting/earlyStopOnDuplicates is safely migrated without resetting other fields
+    // Verify legacy scheduler.json with analyzeLimit=100 & missing skipExisting/earlyStopOnDuplicates/sort/time fields is safely migrated without resetting other fields
     const {
       skipExisting: _omittedSkip,
       earlyStopOnDuplicates: _omittedEarlyStop,
+      playstoreSort: _omittedPsSort,
+      threadsSort: _omittedThreadsSort,
+      xSort: _omittedXSort,
+      xTimeFilter: _omittedXTime,
       ...legacyBase
     } = initialState.data;
     const legacyPayload = {
@@ -287,6 +301,26 @@ async function run(): Promise<void> {
       'Expected missing earlyStopOnDuplicates in legacy scheduler.json to migrate safely to true'
     );
     assert.equal(
+      migratedState.data.playstoreSort,
+      'newest',
+      'Expected missing playstoreSort in legacy scheduler.json to migrate safely to newest'
+    );
+    assert.equal(
+      migratedState.data.threadsSort,
+      'recent',
+      'Expected missing threadsSort in legacy scheduler.json to migrate safely to recent'
+    );
+    assert.equal(
+      migratedState.data.xSort,
+      'latest',
+      'Expected missing xSort in legacy scheduler.json to migrate safely to latest'
+    );
+    assert.equal(
+      migratedState.data.xTimeFilter,
+      'all',
+      'Expected missing xTimeFilter in legacy scheduler.json to migrate safely to all'
+    );
+    assert.equal(
       migratedState.data.target,
       'legacy-migrated-target',
       'Legacy analyzeLimit migration must preserve existing target without resetting config'
@@ -296,6 +330,31 @@ async function run(): Promise<void> {
       '0 8 * * *',
       'Legacy analyzeLimit migration must preserve existing cronExpression'
     );
+
+    // Verify saving & reloading custom playstoreSort, threadsSort, xSort, xTimeFilter via PUT /api/scheduler + initScheduler()
+    const saveSortRes = await fetch(`${baseUrl}/api/scheduler`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        playstoreSort: 'helpfulness',
+        threadsSort: 'top',
+        xSort: 'top',
+        xTimeFilter: 'month',
+      }),
+    });
+    assert.equal(saveSortRes.status, 200, 'PUT /api/scheduler with sort & timeFilter fields must return 200');
+    const savedSortState = (await saveSortRes.json()) as SchedulerApiResponse;
+    assert.equal(savedSortState.data.playstoreSort, 'helpfulness');
+    assert.equal(savedSortState.data.threadsSort, 'top');
+    assert.equal(savedSortState.data.xSort, 'top');
+    assert.equal(savedSortState.data.xTimeFilter, 'month');
+
+    const reloadedSortState = initScheduler();
+    assert.equal(reloadedSortState.data.playstoreSort, 'helpfulness');
+    assert.equal(reloadedSortState.data.threadsSort, 'top');
+    assert.equal(reloadedSortState.data.xSort, 'top');
+    assert.equal(reloadedSortState.data.xTimeFilter, 'month');
+
     // Restore default config before continuing
     fs.writeFileSync(paths.schedulerFile, JSON.stringify(initialState.data, null, 2), 'utf8');
     initScheduler();
@@ -473,7 +532,21 @@ async function run(): Promise<void> {
           'Expected Scheduler "Berhenti Cepat Saat Duplikat" toggle to be checked (ON) by default'
         );
 
+        // Verify dynamic sort/time dropdowns across all 4 sources in SchedulerPanel
+        await panel.locator('#scheduler-source').selectOption('reddit');
+        await panel.locator('#scheduler-reddit-sort').waitFor({ state: 'visible' });
+        await panel.locator('#scheduler-reddit-time').waitFor({ state: 'visible' });
+
+        await panel.locator('#scheduler-source').selectOption('threads');
+        await panel.locator('#scheduler-threads-sort').waitFor({ state: 'visible' });
+
+        await panel.locator('#scheduler-source').selectOption('x');
+        await panel.locator('#scheduler-x-sort').waitFor({ state: 'visible' });
+        await panel.locator('#scheduler-x-time').waitFor({ state: 'visible' });
+
         await panel.locator('#scheduler-source').selectOption('playstore');
+        await panel.locator('#scheduler-ps-sort').waitFor({ state: 'visible' });
+        await panel.locator('#scheduler-ps-sort').selectOption('helpfulness');
         await panel.locator('#scheduler-cron').fill('0 9 * * 1');
         await panel.locator('#scheduler-target').fill('aplikasi pembukuan umkm');
         await panel.getByRole('button', { name: 'Simpan Konfigurasi Jadwal' }).click();
@@ -491,10 +564,12 @@ async function run(): Promise<void> {
           enabled: boolean;
           target: string;
           cronExpression: string;
+          playstoreSort: string;
         };
         assert.equal(persistedOn.enabled, true);
         assert.equal(persistedOn.target, 'aplikasi pembukuan umkm');
         assert.equal(persistedOn.cronExpression, '0 9 * * 1');
+        assert.equal(persistedOn.playstoreSort, 'helpfulness');
 
         await panel.locator('label[for="scheduler-enabled-toggle"]').click();
         await panel.getByTestId('scheduler-feedback').getByText(/dinonaktifkan/i).waitFor({

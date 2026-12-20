@@ -8,6 +8,9 @@ import {
 import {
   scrapeSocial,
   type SocialScrapeOptions,
+  type ThreadsSort,
+  type XSort,
+  type XTimeFilter,
 } from '../scrapers/playwrightSocial.js';
 import {
   buildRedditSearchQuery,
@@ -43,16 +46,25 @@ export interface RedditJobInput
 }
 
 export interface ThreadsJobInput
-  extends Omit<SocialScrapeOptions, 'platform' | 'onLog' | 'existingIds' | 'dedupeStats'> {
+  extends Omit<
+    SocialScrapeOptions,
+    'platform' | 'onLog' | 'existingIds' | 'dedupeStats' | 'sort' | 'timeFilter'
+  > {
   source: 'threads';
+  sort?: ThreadsSort;
   skipExisting?: boolean;
   earlyStopOnDuplicates?: boolean;
   earlyStopDuplicates?: number;
 }
 
 export interface XJobInput
-  extends Omit<SocialScrapeOptions, 'platform' | 'onLog' | 'existingIds' | 'dedupeStats'> {
+  extends Omit<
+    SocialScrapeOptions,
+    'platform' | 'onLog' | 'existingIds' | 'dedupeStats' | 'sort' | 'timeFilter'
+  > {
   source: 'x';
+  sort?: XSort;
+  timeFilter?: XTimeFilter;
   skipExisting?: boolean;
   earlyStopOnDuplicates?: boolean;
   earlyStopDuplicates?: number;
@@ -313,9 +325,24 @@ async function runJobInBackground(
     };
     const existingIds = skipExisting ? loadExistingExternalIds(input.source) : undefined;
 
+    const isChronologicalJobSort =
+      input.source === 'playstore'
+        ? (input.sort ?? 'newest') === 'newest'
+        : input.source === 'reddit'
+          ? (input.sort ?? 'new') === 'new'
+          : input.source === 'threads'
+            ? (input.sort ?? 'recent') === 'recent'
+            : (input.sort ?? 'latest') === 'latest';
+
     if (skipExisting && existingIds && existingIds.size > 0) {
+      const earlyStopLabel =
+        earlyStopDuplicates > 0
+          ? isChronologicalJobSort
+            ? String(earlyStopDuplicates)
+            : 'off/non-kronologis'
+          : 'off/lanjut cari next post';
       onLog(
-        `Smart dedupe aktif: ${existingIds.size} ID lama dimuat dari SQLite (earlyStop=${earlyStopDuplicates > 0 ? earlyStopDuplicates : 'off/lanjut cari next post'})`,
+        `Smart dedupe aktif: ${existingIds.size} ID lama dimuat dari SQLite (earlyStop=${earlyStopLabel})`,
         'info'
       );
     }
@@ -333,6 +360,7 @@ async function runJobInBackground(
       items = await scrapePlayStore({
         target: input.target,
         mode: input.mode,
+        sort: input.sort,
         lang: input.lang,
         country: input.country,
         minRating: input.minRating,
@@ -347,6 +375,8 @@ async function runJobInBackground(
       items = await scrapeSocial({
         platform: input.source,
         keyword: input.keyword,
+        sort: input.sort,
+        ...(input.source === 'x' ? { timeFilter: input.timeFilter } : {}),
         maxItems: input.maxItems,
         headless: input.headless,
         minScrollDelayMs: input.minScrollDelayMs,

@@ -1061,16 +1061,18 @@ async function run(): Promise<void> {
         assert.equal(legacySse.terminalStatus.inserted_count, 0);
         assert.equal(legacySse.terminalStatus.duplicate_count, 5);
 
-        // F. Play Store deterministic multi-page pagination past 15 duplicates (earlyStopDuplicates=0 vs 12)
+        // F. Play Store deterministic multi-page pagination, sort mapping (NEWEST/HELPFULNESS/RATING), & sort-aware early stop
         {
           const { scrapePlayStore } = await import('../scrapers/playstore.js');
           let psMockCalls = 0;
+          const receivedSorts: Array<number | undefined> = [];
           const mockGplay = {
-            sort: { NEWEST: 2 },
+            sort: { NEWEST: 2, HELPFULNESS: 1, RATING: 3 },
             app: async () => ({ appId: 'com.mock.kasir', title: 'Mock Kasir' }),
             search: async () => [{ appId: 'com.mock.kasir', title: 'Mock Kasir' }],
-            reviews: async (opts: { nextPaginationToken?: string }) => {
+            reviews: async (opts: { sort?: number; nextPaginationToken?: string }) => {
               psMockCalls += 1;
+              receivedSorts.push(opts.sort);
               if (!opts.nextPaginationToken) {
                 return {
                   nextPaginationToken: 'tok_page_2',
@@ -1099,6 +1101,7 @@ async function run(): Promise<void> {
           const existingPsIds = new Set(Array.from({ length: 15 }, (_, idx) => `ps_dup_${idx + 1}`));
           const digStats = { skippedExisting: 0, stoppedEarly: false };
           psMockCalls = 0;
+          receivedSorts.length = 0;
           const psDigResults = await scrapePlayStore({
             target: 'com.mock.kasir',
             mode: 'appId',
@@ -1112,22 +1115,89 @@ async function run(): Promise<void> {
           assert.equal(digStats.skippedExisting, 15, 'Play Store earlyStop=0 should skip all 15 page 1 duplicates');
           assert.equal(digStats.stoppedEarly, false);
           assert.equal(psMockCalls, 2, 'Play Store earlyStop=0 should paginate to page 2 via nextPaginationToken');
+          assert.deepEqual(
+            receivedSorts,
+            [2, 2],
+            `Play Store default sort must pass gplay.sort.NEWEST (2), got ${JSON.stringify(receivedSorts)}`
+          );
 
           const earlyStats = { skippedExisting: 0, stoppedEarly: false };
           psMockCalls = 0;
+          receivedSorts.length = 0;
           const psEarlyResults = await scrapePlayStore({
             target: 'com.mock.kasir',
             mode: 'appId',
+            sort: 'newest',
             maxItems: 5,
             existingIds: existingPsIds,
             earlyStopDuplicates: DEFAULT_EARLY_STOP_DUPLICATES,
             dedupeStats: earlyStats,
             gplayClient: mockGplay,
           });
-          assert.equal(psEarlyResults.length, 0, 'Play Store earlyStop=12 should stop on page 1');
+          assert.equal(psEarlyResults.length, 0, 'Play Store sort=newest with earlyStop=12 should stop on page 1');
           assert.equal(earlyStats.skippedExisting, DEFAULT_EARLY_STOP_DUPLICATES);
           assert.equal(earlyStats.stoppedEarly, true);
-          assert.equal(psMockCalls, 1, 'Play Store earlyStop=12 must not fetch page 2');
+          assert.equal(psMockCalls, 1, 'Play Store sort=newest with earlyStop=12 must not fetch page 2');
+          assert.deepEqual(receivedSorts, [2], 'Play Store sort=newest must pass gplay.sort.NEWEST (2)');
+
+          // Sort = 'helpfulness' -> sends HELPFULNESS (1), disables early stop even when earlyStopDuplicates=12, skips 15 duplicates, paginates to page 2
+          const helpfulnessStats = { skippedExisting: 0, stoppedEarly: false };
+          const helpfulnessLogs: string[] = [];
+          psMockCalls = 0;
+          receivedSorts.length = 0;
+          const psHelpfulnessResults = await scrapePlayStore({
+            target: 'com.mock.kasir',
+            mode: 'appId',
+            sort: 'helpfulness',
+            maxItems: 5,
+            existingIds: existingPsIds,
+            earlyStopDuplicates: DEFAULT_EARLY_STOP_DUPLICATES,
+            dedupeStats: helpfulnessStats,
+            gplayClient: mockGplay,
+            onLog: (msg) => helpfulnessLogs.push(msg),
+          });
+          assert.equal(
+            psHelpfulnessResults.length,
+            5,
+            'Play Store sort=helpfulness must ignore earlyStop and collect 5 new reviews from page 2'
+          );
+          assert.equal(
+            helpfulnessStats.skippedExisting,
+            15,
+            'Play Store sort=helpfulness must still skip all 15 existing IDs on page 1'
+          );
+          assert.equal(
+            helpfulnessStats.stoppedEarly,
+            false,
+            'Play Store sort=helpfulness must NOT trigger early stop'
+          );
+          assert.equal(psMockCalls, 2, 'Play Store sort=helpfulness must paginate to page 2');
+          assert.deepEqual(
+            receivedSorts,
+            [1, 1],
+            `Play Store sort=helpfulness must pass gplay.sort.HELPFULNESS (1), got ${JSON.stringify(receivedSorts)}`
+          );
+          assert.ok(
+            helpfulnessLogs.some((l) => /sort=helpfulness/i.test(l) && /diabaikan|non-kronologis/i.test(l)),
+            `Expected log note when earlyStopDuplicates is ignored on sort=helpfulness, got: ${helpfulnessLogs.join(' | ')}`
+          );
+
+          // Sort = 'rating' -> sends RATING (3)
+          psMockCalls = 0;
+          receivedSorts.length = 0;
+          const psRatingResults = await scrapePlayStore({
+            target: 'com.mock.kasir',
+            mode: 'appId',
+            sort: 'rating',
+            maxItems: 3,
+            gplayClient: mockGplay,
+          });
+          assert.equal(psRatingResults.length, 3, 'Play Store sort=rating should collect 3 reviews');
+          assert.deepEqual(
+            receivedSorts,
+            [3],
+            `Play Store sort=rating must pass gplay.sort.RATING (3), got ${JSON.stringify(receivedSorts)}`
+          );
         }
 
         // G. Reddit .rss, old.reddit.com, and www.reddit.com HTML scroll past 15 duplicates when earlyStopDuplicates=0
