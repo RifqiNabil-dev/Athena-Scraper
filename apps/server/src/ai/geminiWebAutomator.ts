@@ -6,6 +6,7 @@ import { db, scrapeJobs, type ScrapeJob } from '../db/index.js';
 import type { LogLevel } from '../scrapers/types.js';
 import { withBrowserLock } from '../services/browserLock.js';
 import { emitJobLog, emitJobStatus, type JobStatusPayload } from '../services/jobRunner.js';
+import { withNetworkRetry } from '../utils/networkRetry.js';
 import {
   AnalysisImportError,
   importAnalysisResult,
@@ -26,6 +27,8 @@ const DEFAULT_RESPONSE_TIMEOUT_MS = 180_000;
 const DEFAULT_STABILITY_MS = 3_000;
 const POLL_INTERVAL_MS = 500;
 const POST_INSERT_SETTLE_MS = 350;
+const EDITOR_HYDRATION_SETTLE_MS = 1_300;
+const INCOMPLETE_JSON_EXTRA_GRACE_MS = 7_000;
 const SEND_BUTTON_READY_TIMEOUT_MS = 6_000;
 const SUBMIT_VERIFY_WINDOW_MS = 2_800;
 const SUBMIT_FAIL_FAST_GRACE_MS = 5_000;
@@ -93,6 +96,7 @@ export interface RunGeminiAnalysisOptions {
   jobId?: number | null;
   timeoutMs?: number;
   stabilityMs?: number;
+  retryBaseDelayMs?: number;
   url?: string;
   onLog?: (message: string, level?: LogLevel, meta?: Record<string, unknown>) => void;
 }
@@ -527,84 +531,168 @@ async function readDomSubmissionMetrics(page: Page): Promise<DomSubmissionMetric
 interface SubmissionBaseline {
   initialResponseCount: number;
   initialUserQueryCount: number;
+  initialUrl: string;
   shrinkThreshold: number;
 }
 
 interface SubmissionCheckState {
   submitted: boolean;
   reason: string | null;
+  editorWiped: boolean;
   editorFound: boolean;
   editorLength: number;
   isStopVisible: boolean;
   responseCount: number;
   userQueryCount: number;
+  currentUrl: string;
+}
+
+function extractGeminiChatSessionId(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const match = parsed.pathname.match(/\/app\/([A-Za-z0-9_-]+)\/?$/);
+    if (!match) return null;
+    const candidate = match[1];
+    if (/^(?:download|settings|updates|faq|privacy|terms)$/i.test(candidate)) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
+function hasTransitionedToChatSessionUrl(initialUrl: string, currentUrl: string): boolean {
+  if (!currentUrl || currentUrl === initialUrl) return false;
+  const initialChatId = extractGeminiChatSessionId(initialUrl);
+  const currentChatId = extractGeminiChatSessionId(currentUrl);
+  return initialChatId === null && currentChatId !== null;
+}
+
+function hasBalancedAnalysisJsonObject(rawText: string): boolean {
+  const text = rawText.trim();
+  if (!text.includes('"processed_post_ids"') && !text.includes('processed_post_ids')) {
+    return false;
+  }
+
+  let inString = false;
+  let escapeNext = false;
+  let depth = 0;
+  let blockStart = -1;
+  let foundCompleteTargetBlock = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+
+    if (inString) {
+      if (escapeNext) {
+        escapeNext = false;
+      } else if (ch === '\\') {
+        escapeNext = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (ch === '{') {
+      if (depth === 0) {
+        blockStart = i;
+      }
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && blockStart !== -1) {
+          const block = text.slice(blockStart, i + 1);
+          if (block.includes('"processed_post_ids"')) {
+            foundCompleteTargetBlock = true;
+          }
+          blockStart = -1;
+        }
+      } else {
+        return false;
+      }
+    }
+  }
+
+  return foundCompleteTargetBlock && depth === 0 && !inString;
+}
+
+function isLikelyCompleteAnalysisJson(snap: ResponseSnapshot): boolean {
+  const candidate = snap.preferredCodeText ?? snap.latestText;
+  return hasBalancedAnalysisJsonObject(candidate);
 }
 
 async function checkPromptSubmitted(
   page: Page,
   baseline: SubmissionBaseline
 ): Promise<SubmissionCheckState> {
-  const [snap, domMetrics] = await Promise.all([
-    readResponseSnapshot(page),
-    readDomSubmissionMetrics(page),
-  ]);
+  const currentUrl = page.url();
+  let snap: ResponseSnapshot;
+  let domMetrics: DomSubmissionMetrics;
+
+  try {
+    [snap, domMetrics] = await Promise.all([
+      readResponseSnapshot(page),
+      readDomSubmissionMetrics(page),
+    ]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      !page.isClosed() &&
+      /Execution context was destroyed|Cannot find context|navigating/i.test(msg)
+    ) {
+      return {
+        submitted: false,
+        reason: null,
+        editorWiped: false,
+        editorFound: false,
+        editorLength: 0,
+        isStopVisible: false,
+        responseCount: 0,
+        userQueryCount: 0,
+        currentUrl: page.url(),
+      };
+    }
+    throw err;
+  }
+
+  let submitted = false;
+  let reason: string | null = null;
 
   if (snap.isStopVisible) {
-    return {
-      submitted: true,
-      reason: 'stop-button-visible',
-      editorFound: domMetrics.editorFound,
-      editorLength: domMetrics.editorLength,
-      isStopVisible: snap.isStopVisible,
-      responseCount: snap.responseCount,
-      userQueryCount: domMetrics.userQueryCount,
-    };
+    submitted = true;
+    reason = 'stop-button-visible';
+  } else if (snap.responseCount > baseline.initialResponseCount) {
+    submitted = true;
+    reason = 'model-response-added';
+  } else if (domMetrics.userQueryCount > baseline.initialUserQueryCount) {
+    submitted = true;
+    reason = 'user-query-added';
+  } else if (hasTransitionedToChatSessionUrl(baseline.initialUrl, currentUrl)) {
+    submitted = true;
+    reason = 'chat-url-created';
   }
 
-  if (snap.responseCount > baseline.initialResponseCount) {
-    return {
-      submitted: true,
-      reason: 'model-response-added',
-      editorFound: domMetrics.editorFound,
-      editorLength: domMetrics.editorLength,
-      isStopVisible: snap.isStopVisible,
-      responseCount: snap.responseCount,
-      userQueryCount: domMetrics.userQueryCount,
-    };
-  }
-
-  if (domMetrics.userQueryCount > baseline.initialUserQueryCount) {
-    return {
-      submitted: true,
-      reason: 'user-query-added',
-      editorFound: domMetrics.editorFound,
-      editorLength: domMetrics.editorLength,
-      isStopVisible: snap.isStopVisible,
-      responseCount: snap.responseCount,
-      userQueryCount: domMetrics.userQueryCount,
-    };
-  }
-
-  if (domMetrics.editorFound && domMetrics.editorLength < baseline.shrinkThreshold) {
-    return {
-      submitted: true,
-      reason: 'editor-cleared',
-      editorFound: domMetrics.editorFound,
-      editorLength: domMetrics.editorLength,
-      isStopVisible: snap.isStopVisible,
-      responseCount: snap.responseCount,
-      userQueryCount: domMetrics.userQueryCount,
-    };
-  }
+  const editorWiped =
+    domMetrics.editorFound && domMetrics.editorLength < baseline.shrinkThreshold && !submitted;
 
   return {
-    submitted: false,
-    reason: null,
+    submitted,
+    reason,
+    editorWiped,
     editorFound: domMetrics.editorFound,
     editorLength: domMetrics.editorLength,
     isStopVisible: snap.isStopVisible,
     responseCount: snap.responseCount,
     userQueryCount: domMetrics.userQueryCount,
+    currentUrl,
   };
 }
 
@@ -720,8 +808,10 @@ async function collectInputAreaButtonDiagnostics(page: Page): Promise<string[]> 
 }
 
 interface SubmitPromptOptions {
+  promptText: string;
   initialResponseCount: number;
   initialUserQueryCount: number;
+  initialUrl: string;
   expectedPromptLength: number;
   log: (msg: string, level?: LogLevel, meta?: Record<string, unknown>) => void;
 }
@@ -731,25 +821,103 @@ async function submitPromptWithVerification(
   editor: Locator,
   options: SubmitPromptOptions
 ): Promise<void> {
-  const { initialResponseCount, initialUserQueryCount, expectedPromptLength, log } = options;
+  const {
+    promptText,
+    initialResponseCount,
+    initialUserQueryCount,
+    initialUrl,
+    expectedPromptLength,
+    log,
+  } = options;
   const baseline: SubmissionBaseline = {
     initialResponseCount,
     initialUserQueryCount,
+    initialUrl,
     shrinkThreshold:
       expectedPromptLength >= 100
         ? 50
         : Math.max(1, Math.floor(expectedPromptLength * 0.25)),
   };
 
-  // Percobaan 1: Tunggu tombol kirim benar-benar aktif (aria-disabled !== 'true', timeout 6s), lalu klik
-  const activeBtn1 = await waitForActiveSendButton(page, SEND_BUTTON_READY_TIMEOUT_MS);
+  let currentEditor = editor;
+
+  const ensureEditorPopulated = async (
+    attemptLabel: string
+  ): Promise<{ alreadySubmitted: boolean; reinserted: boolean; state: SubmissionCheckState }> => {
+    const state = await checkPromptSubmitted(page, baseline);
+    if (state.submitted) {
+      log(
+        `[${attemptLabel}] Prompt sudah terverifikasi terkirim (${state.reason}, sisa editor=${state.editorLength} kar).`,
+        'info',
+        { reason: state.reason, editorLength: state.editorLength }
+      );
+      return { alreadySubmitted: true, reinserted: false, state };
+    }
+
+    if (state.editorWiped || !state.editorFound || state.editorLength < baseline.shrinkThreshold) {
+      log(
+        `[${attemptLabel}] Editor terdeteksi ter-reset/kosong (${state.editorLength} kar, editorWiped=${state.editorWiped}) akibat reload/hydration Gemini Web. Menunggu editor siap dan menyuntikkan ulang prompt...`,
+        'warn',
+        { editorWiped: state.editorWiped, editorFound: state.editorFound, editorLength: state.editorLength }
+      );
+      currentEditor = await waitForAuthenticatedEditor(page);
+      const [postSnap, postDom] = await Promise.all([
+        readResponseSnapshot(page),
+        readDomSubmissionMetrics(page),
+      ]);
+      baseline.initialResponseCount = Math.min(baseline.initialResponseCount, postSnap.responseCount);
+      baseline.initialUserQueryCount = Math.min(
+        baseline.initialUserQueryCount,
+        postDom.userQueryCount
+      );
+      await insertPromptInstantly(currentEditor, promptText);
+      return { alreadySubmitted: false, reinserted: true, state };
+    }
+
+    return { alreadySubmitted: false, reinserted: false, state };
+  };
+
+  // Percobaan 1: Pastikan editor tidak ter-reset oleh reload/hydration, tunggu tombol kirim aktif, lalu klik
+  const prep1 = await ensureEditorPopulated('Percobaan 1/3');
+  if (prep1.alreadySubmitted) {
+    return;
+  }
+
+  let activeBtn1 = await waitForActiveSendButton(page, SEND_BUTTON_READY_TIMEOUT_MS);
+  if (!activeBtn1) {
+    const midPrep1 = await ensureEditorPopulated('Percobaan 1/3');
+    if (midPrep1.alreadySubmitted) {
+      return;
+    }
+    if (midPrep1.reinserted) {
+      activeBtn1 = await waitForActiveSendButton(page, SEND_BUTTON_READY_TIMEOUT_MS);
+    }
+  } else {
+    const preClickPrep1 = await ensureEditorPopulated('Percobaan 1/3');
+    if (preClickPrep1.alreadySubmitted) {
+      return;
+    }
+    if (preClickPrep1.reinserted) {
+      activeBtn1 = await waitForActiveSendButton(page, SEND_BUTTON_READY_TIMEOUT_MS);
+    }
+  }
+
   if (activeBtn1) {
     log(
       `[Percobaan 1/3] Mengklik tombol kirim Gemini Web (${activeBtn1.selector})...`,
       'info',
       { attempt: 1, selector: activeBtn1.selector }
     );
-    await activeBtn1.button.click();
+    try {
+      await activeBtn1.button.click({ timeout: 5_000 });
+    } catch (clickErr) {
+      const msg = clickErr instanceof Error ? clickErr.message : String(clickErr);
+      log(
+        `[Percobaan 1/3] Peringatan saat klik tombol kirim (${activeBtn1.selector}): ${msg}`,
+        'warn',
+        { attempt: 1, selector: activeBtn1.selector }
+      );
+    }
     const check1 = await waitForSubmissionConfirmation(page, baseline, SUBMIT_VERIFY_WINDOW_MS);
     if (check1.submitted) {
       log(
@@ -760,9 +928,14 @@ async function submitPromptWithVerification(
       return;
     }
     log(
-      `[Percobaan 1/3] Prompt belum terdeteksi terkirim setelah klik (${activeBtn1.selector}), sisa editor=${check1.editorLength} kar. Lanjut ke percobaan 2...`,
+      `[Percobaan 1/3] Prompt belum terdeteksi terkirim setelah klik (${activeBtn1.selector}), sisa editor=${check1.editorLength} kar, editorWiped=${check1.editorWiped}. Lanjut ke percobaan 2...`,
       'warn',
-      { attempt: 1, selector: activeBtn1.selector, editorLength: check1.editorLength }
+      {
+        attempt: 1,
+        selector: activeBtn1.selector,
+        editorLength: check1.editorLength,
+        editorWiped: check1.editorWiped,
+      }
     );
   } else {
     log(
@@ -774,40 +947,59 @@ async function submitPromptWithVerification(
     );
   }
 
-  // Percobaan 2: Fokus ulang ke editor, picu event input, lalu klik ulang tombol kirim (atau fallback Enter)
-  const editor2 = (await findFirstVisibleLocator(page, EDITOR_SELECTORS)) ?? editor;
-  try {
-    await editor2.click({ timeout: 3_000 });
-  } catch {
-    // Ignore click error if editor is already focused or overlaid
+  // Percobaan 2: Cek editorWiped (re-insert jika ter-reset), atau fokus ulang & picu event input, lalu klik ulang / fallback Enter
+  const prep2 = await ensureEditorPopulated('Percobaan 2/3');
+  if (prep2.alreadySubmitted) {
+    return;
   }
-  await editor2
-    .evaluate((el) => {
-      const htmlEl = el as HTMLElement;
-      htmlEl.focus();
-      htmlEl.dispatchEvent(
-        new InputEvent('input', {
-          bubbles: true,
-          composed: true,
-          cancelable: true,
-          inputType: 'insertText',
-        })
-      );
-      htmlEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-    })
-    .catch(() => {
-      // Ignore transient detachment
-    });
-  await sleep(POST_INSERT_SETTLE_MS);
 
-  const activeBtn2 = await waitForActiveSendButton(page, 2_000);
+  const editor2 = (await findFirstVisibleLocator(page, EDITOR_SELECTORS)) ?? currentEditor;
+  if (!prep2.reinserted) {
+    try {
+      await editor2.click({ timeout: 3_000 });
+    } catch {
+      // Ignore click error if editor is already focused or overlaid
+    }
+    await editor2
+      .evaluate((el) => {
+        const htmlEl = el as HTMLElement;
+        htmlEl.focus();
+        htmlEl.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            cancelable: true,
+            inputType: 'insertText',
+          })
+        );
+        htmlEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      })
+      .catch(() => {
+        // Ignore transient detachment
+      });
+    await sleep(POST_INSERT_SETTLE_MS);
+  }
+
+  const activeBtn2 = await waitForActiveSendButton(
+    page,
+    prep2.reinserted ? SEND_BUTTON_READY_TIMEOUT_MS : 2_500
+  );
   if (activeBtn2) {
     log(
-      `[Percobaan 2/3] Fokus ulang & event input dipicu; mengklik ulang tombol kirim (${activeBtn2.selector})...`,
+      `[Percobaan 2/3] ${prep2.reinserted ? 'Prompt disuntikkan ulang' : 'Fokus ulang & event input dipicu'}; mengklik ulang tombol kirim (${activeBtn2.selector})...`,
       'info',
-      { attempt: 2, selector: activeBtn2.selector }
+      { attempt: 2, selector: activeBtn2.selector, reinserted: prep2.reinserted }
     );
-    await activeBtn2.button.click();
+    try {
+      await activeBtn2.button.click({ timeout: 5_000 });
+    } catch (clickErr) {
+      const msg = clickErr instanceof Error ? clickErr.message : String(clickErr);
+      log(
+        `[Percobaan 2/3] Peringatan saat klik tombol kirim (${activeBtn2.selector}): ${msg}`,
+        'warn',
+        { attempt: 2, selector: activeBtn2.selector }
+      );
+    }
   } else {
     log(
       '[Percobaan 2/3] Tombol kirim aktif tidak ditemukan setelah fokus ulang; mencoba fallback tekan Enter...',
@@ -815,7 +1007,7 @@ async function submitPromptWithVerification(
       { attempt: 2, fallback: 'Enter' }
     );
     await editor2.focus().catch(() => {});
-    await editor2.press('Enter');
+    await editor2.press('Enter').catch(() => {});
   }
 
   const check2 = await waitForSubmissionConfirmation(page, baseline, SUBMIT_VERIFY_WINDOW_MS);
@@ -829,20 +1021,46 @@ async function submitPromptWithVerification(
   }
 
   log(
-    `[Percobaan 2/3] Prompt masih belum terkirim (sisa editor=${check2.editorLength} kar). Lanjut ke percobaan 3...`,
+    `[Percobaan 2/3] Prompt masih belum terkirim (sisa editor=${check2.editorLength} kar, editorWiped=${check2.editorWiped}). Lanjut ke percobaan 3...`,
     'warn',
-    { attempt: 2, editorLength: check2.editorLength }
+    { attempt: 2, editorLength: check2.editorLength, editorWiped: check2.editorWiped }
   );
 
-  // Percobaan 3: Fokus ke editor lalu tekan Enter (atau Control+Enter bila Enter hanya menambah baris baru)
-  const editor3 = (await findFirstVisibleLocator(page, EDITOR_SELECTORS)) ?? editor;
+  // Percobaan 3: Cek editorWiped (re-insert jika ter-reset), lalu klik tombol aktif atau tekan Enter / Control+Enter
+  const prep3 = await ensureEditorPopulated('Percobaan 3/3');
+  if (prep3.alreadySubmitted) {
+    return;
+  }
+
+  const editor3 = (await findFirstVisibleLocator(page, EDITOR_SELECTORS)) ?? currentEditor;
+  if (prep3.reinserted) {
+    const activeBtn3 = await waitForActiveSendButton(page, 2_500);
+    if (activeBtn3) {
+      log(
+        `[Percobaan 3/3] Prompt disuntikkan ulang; mengklik tombol kirim (${activeBtn3.selector})...`,
+        'info',
+        { attempt: 3, selector: activeBtn3.selector, reinserted: true }
+      );
+      await activeBtn3.button.click({ timeout: 5_000 }).catch(() => {});
+      const check3Btn = await waitForSubmissionConfirmation(page, baseline, SUBMIT_VERIFY_WINDOW_MS);
+      if (check3Btn.submitted) {
+        log(
+          `Prompt terverifikasi terkirim pada percobaan 3 (${check3Btn.reason}, sisa editor=${check3Btn.editorLength} kar).`,
+          'info',
+          { attempt: 3, reason: check3Btn.reason, editorLength: check3Btn.editorLength }
+        );
+        return;
+      }
+    }
+  }
+
   await editor3.click({ timeout: 3_000 }).catch(() => {});
   await editor3.focus().catch(() => {});
   log('[Percobaan 3/3] Fokus ke editor dan menekan Enter untuk mengirim prompt...', 'warn', {
     attempt: 3,
     key: 'Enter',
   });
-  await editor3.press('Enter');
+  await editor3.press('Enter').catch(() => {});
 
   const check3Enter = await waitForSubmissionConfirmation(page, baseline, 1_200);
   if (check3Enter.submitted) {
@@ -860,7 +1078,7 @@ async function submitPromptWithVerification(
     { attempt: 3, key: 'Control+Enter' }
   );
   await editor3.focus().catch(() => {});
-  await editor3.press('Control+Enter');
+  await editor3.press('Control+Enter').catch(() => {});
 
   const check3CtrlEnter = await waitForSubmissionConfirmation(
     page,
@@ -931,6 +1149,7 @@ async function waitForGeminiResponse(
   let lastText = '';
   let lastLength = 0;
   let stableSince: number | null = null;
+  let loggedIncompleteGrace = false;
   let lastProgressLogAt = startedAt;
 
   while (Date.now() < deadline) {
@@ -945,6 +1164,7 @@ async function waitForGeminiResponse(
         log('Gemini sedang men-generate respons (tombol Stop aktif)...', 'info');
       }
       stableSince = null;
+      loggedIncompleteGrace = false;
       lastText = snap.latestText;
       lastLength = snap.latestText.length;
     } else if (hasNewResponse) {
@@ -961,23 +1181,43 @@ async function waitForGeminiResponse(
         lastText = snap.latestText;
         lastLength = snap.latestText.length;
         stableSince = now;
+        loggedIncompleteGrace = false;
       } else {
         if (stableSince === null) {
           stableSince = now;
         }
-        if (now - stableSince >= stabilityMs) {
-          log(
-            `Respons Gemini selesai dan stabil (${lastLength} karakter, ${(
-              (now - startedAt) /
-              1000
-            ).toFixed(1)}s).`,
-            'success',
-            { responseLength: lastLength }
-          );
-          if (snap.preferredCodeText) {
-            return `\`\`\`json\n${snap.preferredCodeText}\n\`\`\``;
+        const stableElapsedMs = now - stableSince;
+        if (stableElapsedMs >= stabilityMs) {
+          const jsonComplete = isLikelyCompleteAnalysisJson(snap);
+          const maxEffectiveStabilityMs = stabilityMs + INCOMPLETE_JSON_EXTRA_GRACE_MS;
+
+          if (!jsonComplete && stableElapsedMs < maxEffectiveStabilityMs) {
+            if (!loggedIncompleteGrace) {
+              loggedIncompleteGrace = true;
+              log(
+                `Respons Gemini stabil ${Math.round(
+                  stabilityMs / 1000
+                )}s namun JSON belum tampak utuh (${lastLength} kar); memperpanjang pemantauan hingga +${Math.round(
+                  INCOMPLETE_JSON_EXTRA_GRACE_MS / 1000
+                )}s untuk toleransi jeda/RTO streaming...`,
+                'warn',
+                { responseLength: lastLength, extraGraceMs: INCOMPLETE_JSON_EXTRA_GRACE_MS }
+              );
+            }
+          } else {
+            log(
+              `Respons Gemini selesai dan stabil (${lastLength} karakter, ${(
+                (now - startedAt) /
+                1000
+              ).toFixed(1)}s).`,
+              'success',
+              { responseLength: lastLength, jsonComplete }
+            );
+            if (snap.preferredCodeText) {
+              return `\`\`\`json\n${snap.preferredCodeText}\n\`\`\``;
+            }
+            return snap.latestText;
           }
-          return snap.latestText;
         }
       }
     }
@@ -1138,14 +1378,36 @@ export async function runGeminiWebAnalysis(
 
         const page = context.pages()[0] ?? (await context.newPage());
         log(`Membuka Gemini Web: ${targetUrl}`, 'info');
-        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+        await withNetworkRetry(
+          () => page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 }),
+          {
+            label: 'gemini-goto',
+            maxRetries: 2,
+            baseDelayMs: options?.retryBaseDelayMs ?? 2_000,
+            onRetry: (attempt, maxRetries, delayMs, err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              log(
+                `Navigasi Gemini Web mengalami gangguan jaringan/RTO (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${Math.round(
+                  delayMs / 1000
+                )}s...`,
+                'warn',
+                { attempt, maxRetries, delayMs }
+              );
+            },
+          }
+        );
+
+        await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
 
         log('Memeriksa status login sesi Gemini Web...', 'info');
+        await waitForAuthenticatedEditor(page);
+        await sleep(EDITOR_HYDRATION_SETTLE_MS);
         const editor = await waitForAuthenticatedEditor(page);
         log('Sesi Gemini Web terverifikasi dan editor chat siap.', 'info');
 
         const initialSnapshot = await readResponseSnapshot(page);
         const initialDomMetrics = await readDomSubmissionMetrics(page);
+        const initialUrl = page.url();
         log(
           `Memasukkan prompt (${promptResult.prompt.length} karakter) secara instan ke editor...`,
           'info'
@@ -1154,8 +1416,10 @@ export async function runGeminiWebAnalysis(
 
         log('Mengirim prompt ke Gemini Web dengan verifikasi status terkirim...', 'info');
         await submitPromptWithVerification(page, editor, {
+          promptText: promptResult.prompt,
           initialResponseCount: initialSnapshot.responseCount,
           initialUserQueryCount: initialDomMetrics.userQueryCount,
+          initialUrl,
           expectedPromptLength: promptResult.prompt.length,
           log,
         });

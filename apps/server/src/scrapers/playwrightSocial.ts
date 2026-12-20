@@ -3,6 +3,7 @@ import { chromium, type BrowserContext, type Page, type Response } from 'playwri
 import { env } from '../config/env.js';
 import { getBrowserProfilePath, resolveBrowserProfilePath } from '../config/paths.js';
 import { withBrowserLock } from '../services/browserLock.js';
+import { withNetworkRetry } from '../utils/networkRetry.js';
 import {
   DEFAULT_EARLY_STOP_DUPLICATES,
   type NormalizedRawPost,
@@ -37,6 +38,7 @@ export interface SocialScrapeOptions {
   existingIds?: ReadonlySet<string>;
   earlyStopDuplicates?: number;
   dedupeStats?: ScrapeDedupeStats;
+  retryBaseDelayMs?: number;
   onLog?: ScrapeLogger;
 }
 
@@ -1403,7 +1405,25 @@ export async function scrapeSocial(
 
         const searchUrl = getPlatformSearchUrl(platform, cleanKeyword);
         log(`[${platform}] Membuka halaman pencarian: ${searchUrl}`, 'info');
-        await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+        const activePage = page;
+        await withNetworkRetry(
+          () => activePage.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 }),
+          {
+            label: `social-goto-${platform}`,
+            maxRetries: 2,
+            baseDelayMs: options.retryBaseDelayMs ?? 2_000,
+            onRetry: (attempt, maxRetries, delayMs, err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              log(
+                `[${platform}] Navigasi ke halaman pencarian mengalami gangguan jaringan/RTO (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${Math.round(
+                  delayMs / 1000
+                )}s...`,
+                'warn',
+                { attempt, maxRetries, delayMs }
+              );
+            },
+          }
+        );
 
         log(`[${platform}] Memeriksa status sesi login ${label}...`, 'info');
         await waitForSocialSearchReady(context, page, platform, 15_000);

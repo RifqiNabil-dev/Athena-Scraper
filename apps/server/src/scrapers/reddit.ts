@@ -2,6 +2,11 @@ import { chromium, type BrowserContext, type Page } from 'playwright';
 import { env } from '../config/env.js';
 import { getBrowserProfilePath } from '../config/paths.js';
 import { withBrowserLock } from '../services/browserLock.js';
+import {
+  isTransientHttpStatus,
+  isTransientNetworkError,
+  withNetworkRetry,
+} from '../utils/networkRetry.js';
 import { getSocialProfileStatus } from './playwrightSocial.js';
 import {
   DEFAULT_EARLY_STOP_DUPLICATES,
@@ -705,7 +710,8 @@ async function fetchRssPagesForSubreddits(params: {
     let response = await fetchWithTimeout(
       rssUrl,
       userAgent,
-      'application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
+      'application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+      log
     );
 
     if (response.status === 429) {
@@ -722,7 +728,8 @@ async function fetchRssPagesForSubreddits(params: {
       response = await fetchWithTimeout(
         rssUrl,
         userAgent,
-        'application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
+        'application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+        log
       );
     }
 
@@ -1813,10 +1820,27 @@ export async function scrapeRedditViaPlaywright(params: {
           'info'
         );
         try {
-          await mainPage.goto(homeUrl, {
-            waitUntil: 'domcontentloaded',
-            timeout: 35_000,
-          });
+          await withNetworkRetry(
+            () =>
+              mainPage.goto(homeUrl, {
+                waitUntil: 'domcontentloaded',
+                timeout: 35_000,
+              }),
+            {
+              label: 'reddit-pw-warmup',
+              maxRetries: 1,
+              baseDelayMs: 1_500,
+              onRetry: (attempt, maxRetries, delayMs, err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                log(
+                  `[reddit][playwright] Navigasi warmup ${homeUrl} gagal sementara (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${(
+                    delayMs / 1000
+                  ).toFixed(1)}s...`,
+                  'warn'
+                );
+              },
+            }
+          );
           const warmupPreview = await mainPage
             .evaluate(() => (document.body ? document.body.innerText : '').slice(0, 1000))
             .catch(() => '');
@@ -1860,9 +1884,23 @@ export async function scrapeRedditViaPlaywright(params: {
 
           // Ensure mainPage is still on homeOrigin before same-origin fetch
           if (!mainPage.url().startsWith(homeOrigin)) {
-            await mainPage
-              .goto(homeUrl, { waitUntil: 'domcontentloaded', timeout: 35_000 })
-              .catch(() => {});
+            await withNetworkRetry(
+              () => mainPage.goto(homeUrl, { waitUntil: 'domcontentloaded', timeout: 35_000 }),
+              {
+                label: 'reddit-pw-rehome',
+                maxRetries: 1,
+                baseDelayMs: 1_500,
+                onRetry: (attempt, maxRetries, delayMs, err) => {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  log(
+                    `[reddit][playwright] Re-home ${homeUrl} gagal sementara (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${(
+                      delayMs / 1000
+                    ).toFixed(1)}s...`,
+                    'warn'
+                  );
+                },
+              }
+            ).catch(() => {});
           }
 
           // Strategy A: Same-origin fetch to .json inside Chromium
@@ -2003,10 +2041,27 @@ export async function scrapeRedditViaPlaywright(params: {
                 `[reddit][playwright] Membuka old.reddit.com HTML (hal ${pageNum}): ${target.desc}`,
                 'info'
               );
-              const navRes = await oldRedditPage.goto(nextHtmlUrl, {
-                waitUntil: 'domcontentloaded',
-                timeout: 35_000,
-              });
+              const navRes = await withNetworkRetry(
+                () =>
+                  oldRedditPage!.goto(nextHtmlUrl!, {
+                    waitUntil: 'domcontentloaded',
+                    timeout: 35_000,
+                  }),
+                {
+                  label: `reddit-pw-old:${target.desc}:p${pageNum}`,
+                  maxRetries: 2,
+                  baseDelayMs: 1_500,
+                  onRetry: (attempt, maxRetries, delayMs, err) => {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    log(
+                      `[reddit][playwright] Navigasi old.reddit.com (${target.desc}, hal ${pageNum}) gangguan jaringan/RTO (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${(
+                        delayMs / 1000
+                      ).toFixed(1)}s...`,
+                      'warn'
+                    );
+                  },
+                }
+              );
               const navStatus = navRes?.status() ?? 0;
               if (navStatus === 403) {
                 const bodyPreview = await oldRedditPage
@@ -2091,10 +2146,27 @@ export async function scrapeRedditViaPlaywright(params: {
               'info'
             );
 
-            const navRes = await mainPage.goto(modernUrl, {
-              waitUntil: 'domcontentloaded',
-              timeout: 35_000,
-            });
+            const navRes = await withNetworkRetry(
+              () =>
+                mainPage.goto(modernUrl, {
+                  waitUntil: 'domcontentloaded',
+                  timeout: 35_000,
+                }),
+              {
+                label: `reddit-pw-modern:${target.desc}`,
+                maxRetries: 2,
+                baseDelayMs: 1_500,
+                onRetry: (attempt, maxRetries, delayMs, err) => {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  log(
+                    `[reddit][playwright] Navigasi www.reddit.com (${target.desc}) gangguan jaringan/RTO (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${(
+                      delayMs / 1000
+                    ).toFixed(1)}s...`,
+                    'warn'
+                  );
+                },
+              }
+            );
             const navStatus = navRes?.status() ?? 0;
 
             if (navStatus === 403) {
@@ -2387,7 +2459,7 @@ export async function scrapeReddit(
     log(`[reddit] Fetching page ${page}: ${targetDesc}`, 'info');
     requestIndex += 1;
 
-    let response = await fetchWithTimeout(url, userAgent);
+    let response = await fetchWithTimeout(url, userAgent, 'application/json', log);
 
     if (response.status === 429) {
       const retryAfterHeader = Number(response.headers.get('retry-after'));
@@ -2397,7 +2469,7 @@ export async function scrapeReddit(
       log(`[reddit] Rate limited (429). Waiting ${waitMs}ms before retrying once...`, 'warn');
       await sleep(waitMs);
       requestIndex += 1;
-      response = await fetchWithTimeout(url, userAgent);
+      response = await fetchWithTimeout(url, userAgent, 'application/json', log);
     }
 
     if (response.status === 403) {
@@ -2578,21 +2650,67 @@ export async function scrapeReddit(
   return results;
 }
 
+class RedditTransientHttp5xxError extends Error {
+  public readonly response: Response;
+  public readonly status: number;
+
+  constructor(response: Response) {
+    super(`HTTP ${response.status} ${response.statusText || 'Server Error'}`);
+    this.name = 'RedditTransientHttp5xxError';
+    this.response = response;
+    this.status = response.status;
+  }
+}
+
 async function fetchWithTimeout(
   url: string,
   userAgent: string,
-  accept = 'application/json'
+  accept = 'application/json',
+  log?: ScrapeLogger
 ): Promise<Response> {
   try {
-    return await fetch(url, {
-      method: 'GET',
-      headers: {
-        'User-Agent': userAgent,
-        Accept: accept,
+    return await withNetworkRetry(
+      async () => {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers: {
+            'User-Agent': userAgent,
+            Accept: accept,
+          },
+          signal: AbortSignal.timeout(20000),
+        });
+
+        // Retry transient 5xx only; NEVER retry 403/404/429 so fallbacks & rate-limit handling stay fast
+        if (isTransientHttpStatus(res.status)) {
+          throw new RedditTransientHttp5xxError(res);
+        }
+
+        return res;
       },
-      signal: AbortSignal.timeout(20000),
-    });
+      {
+        label: 'reddit-fetch',
+        maxRetries: 2,
+        baseDelayMs: 1_500,
+        shouldRetry: (err) =>
+          err instanceof RedditTransientHttp5xxError || isTransientNetworkError(err),
+        onRetry: (attempt, maxRetries, delayMs, err) => {
+          if (err instanceof RedditTransientHttp5xxError) {
+            void err.response.body?.cancel().catch(() => {});
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          log?.(
+            `[reddit] Permintaan mengalami gangguan jaringan/HTTP 5xx (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${(
+              delayMs / 1000
+            ).toFixed(1)}s...`,
+            'warn'
+          );
+        },
+      }
+    );
   } catch (err) {
+    if (err instanceof RedditTransientHttp5xxError) {
+      return err.response;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(
       `Network error connecting to Reddit (${msg}). Pastikan koneksi internet aktif dan reddit.com dapat diakses.`

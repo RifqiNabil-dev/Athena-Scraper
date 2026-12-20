@@ -1,3 +1,4 @@
+import { withNetworkRetry } from '../utils/networkRetry.js';
 import {
   DEFAULT_EARLY_STOP_DUPLICATES,
   type NormalizedRawPost,
@@ -19,6 +20,7 @@ export interface PlayStoreScrapeOptions {
   earlyStopDuplicates?: number;
   dedupeStats?: ScrapeDedupeStats;
   gplayClient?: GplayApi;
+  retryBaseDelayMs?: number;
   onLog?: ScrapeLogger;
 }
 
@@ -160,10 +162,11 @@ async function resolveTargetApps(
     lang: string;
     country: string;
     maxApps: number;
+    retryBaseDelayMs: number;
     log: ScrapeLogger;
   }
 ): Promise<ResolvedApp[]> {
-  const { target, mode, lang, country, maxApps, log } = options;
+  const { target, mode, lang, country, maxApps, retryBaseDelayMs, log } = options;
   const trimmedTarget = target.trim();
   if (!trimmedTarget) {
     throw new Error('Play Store target (App ID or keyword) is required');
@@ -197,7 +200,7 @@ async function resolveTargetApps(
             `App ID "${appId}" not found directly; falling back to keyword search`,
             'warn'
           );
-          return searchAppsByKeyword(gplay, trimmedTarget, maxApps, lang, country, log);
+          return searchAppsByKeyword(gplay, trimmedTarget, maxApps, lang, country, retryBaseDelayMs, log);
         }
         if (isNotFound && mode === 'appId') {
           throw new Error(`Play Store app not found: ${appId}`);
@@ -216,7 +219,7 @@ async function resolveTargetApps(
     return resolved;
   }
 
-  return searchAppsByKeyword(gplay, trimmedTarget, maxApps, lang, country, log);
+  return searchAppsByKeyword(gplay, trimmedTarget, maxApps, lang, country, retryBaseDelayMs, log);
 }
 
 async function searchAppsByKeyword(
@@ -225,10 +228,27 @@ async function searchAppsByKeyword(
   maxApps: number,
   lang: string,
   country: string,
+  retryBaseDelayMs: number,
   log: ScrapeLogger
 ): Promise<ResolvedApp[]> {
   log(`Searching Play Store apps for keyword "${term}" (lang=${lang}, country=${country})...`, 'info');
-  const found = await gplay.search({ term, num: maxApps, lang, country });
+  const found = await withNetworkRetry(
+    () => gplay.search({ term, num: maxApps, lang, country }),
+    {
+      label: `playstore-search:${term}`,
+      maxRetries: 2,
+      baseDelayMs: retryBaseDelayMs,
+      onRetry: (attempt, maxRetries, delayMs, err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(
+          `[playstore] Pencarian "${term}" mengalami gangguan jaringan/RTO (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${Math.round(
+            delayMs / 1000
+          )}s...`,
+          'warn'
+        );
+      },
+    }
+  );
 
   const resolved: ResolvedApp[] = [];
   const seen = new Set<string>();
@@ -281,6 +301,7 @@ export async function scrapePlayStore(
     throw new Error('Play Store rating filter must include at least one star rating (1-5)');
   }
 
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? 2_000;
   const gplay = options.gplayClient ?? (await loadGplay());
   const apps = await resolveTargetApps(gplay, {
     target: options.target,
@@ -288,6 +309,7 @@ export async function scrapePlayStore(
     lang,
     country,
     maxApps,
+    retryBaseDelayMs,
     log,
   });
 
@@ -331,15 +353,32 @@ export async function scrapePlayStore(
         await sleep(PAGE_DELAY_MS);
       }
 
-      const response = await gplay.reviews({
-        appId: app.appId,
-        lang,
-        country,
-        sort: sortNewest,
-        num: 150,
-        paginate: true,
-        nextPaginationToken,
-      });
+      const response = await withNetworkRetry(
+        () =>
+          gplay.reviews({
+            appId: app.appId,
+            lang,
+            country,
+            sort: sortNewest,
+            num: 150,
+            paginate: true,
+            nextPaginationToken,
+          }),
+        {
+          label: `playstore-reviews:${app.appId}:p${page}`,
+          maxRetries: 2,
+          baseDelayMs: retryBaseDelayMs,
+          onRetry: (attempt, maxRetries, delayMs, err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            log(
+              `[playstore] Fetch review ${app.appId} (hal ${page}) mengalami gangguan jaringan/RTO (${msg}). Mencoba ulang (${attempt}/${maxRetries}) dalam ${Math.round(
+                delayMs / 1000
+              )}s...`,
+              'warn'
+            );
+          },
+        }
+      );
 
       const batch = Array.isArray(response?.data) ? response.data : [];
       let pageMatched = 0;

@@ -106,8 +106,13 @@ async function run(): Promise<void> {
   } = await import('../ai/promptBuilder.js');
   const {
     GEMINI_LOGIN_REQUIRED_MESSAGE,
+    GeminiNotLoggedInError,
     runGeminiWebAnalysis,
   } = await import('../ai/geminiWebAutomator.js');
+  const { AnalysisImportError } = await import('../ai/importer.js');
+  const { SocialNotLoggedInError } = await import('../scrapers/playwrightSocial.js');
+  const { isTransientNetworkError, withNetworkRetry } = await import('../utils/networkRetry.js');
+  const { z } = await import('zod');
 
   // 1. Test browserLock concurrency, FIFO order, and release on error
   {
@@ -149,6 +154,184 @@ async function run(): Promise<void> {
     assert.equal(isBrowserBusy(), false, 'browserLock must be released even after error');
     assert.equal(getBrowserLockState().queueLength, 0);
     console.log('[smoke:phase3] PASS: browserLock enforces max concurrency=1, FIFO, and release-on-error');
+  }
+
+  // 1b. Unit tests for isTransientNetworkError & withNetworkRetry
+  {
+    // Transient errors must be classified as retryable (true)
+    const transientCases: Array<[string, unknown]> = [
+      ['ETIMEDOUT code', Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' })],
+      ['ECONNRESET code', Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })],
+      [
+        'fetch failed with UND_ERR_CONNECT_TIMEOUT cause',
+        new TypeError('fetch failed', {
+          cause: Object.assign(new Error('Connect Timeout Error'), {
+            code: 'UND_ERR_CONNECT_TIMEOUT',
+          }),
+        }),
+      ],
+      ['AbortError', new DOMException('The operation was aborted', 'AbortError')],
+      ['TimeoutError', new DOMException('The operation timed out', 'TimeoutError')],
+      [
+        'Playwright net::ERR_CONNECTION_TIMED_OUT',
+        new Error('page.goto: net::ERR_CONNECTION_TIMED_OUT at https://gemini.google.com/app'),
+      ],
+      [
+        'Playwright net::ERR_INTERNET_DISCONNECTED',
+        new Error('page.goto: net::ERR_INTERNET_DISCONNECTED at https://x.com/search'),
+      ],
+      [
+        'Playwright net::ERR_NAME_NOT_RESOLVED',
+        new Error('page.goto: net::ERR_NAME_NOT_RESOLVED at https://www.threads.net/search'),
+      ],
+      [
+        'Playwright net::ERR_TIMED_OUT',
+        new Error('page.goto: net::ERR_TIMED_OUT at https://www.reddit.com/'),
+      ],
+      [
+        'Playwright Navigation timeout',
+        new Error('Navigation timeout of 45000 ms exceeded'),
+      ],
+      [
+        'HTTP 503 transient server error',
+        Object.assign(new Error('Error requesting Google Play: status code 503'), { status: 503 }),
+      ],
+    ];
+
+    for (const [label, sampleErr] of transientCases) {
+      assert.equal(
+        isTransientNetworkError(sampleErr),
+        true,
+        `Expected isTransientNetworkError=true for ${label}`
+      );
+    }
+
+    // Non-transient errors must NEVER be retried (false)
+    const zodRes = z.object({ limit: z.number().min(10) }).safeParse({ limit: 1 });
+    assert.equal(zodRes.success, false);
+    const nonTransientCases: Array<[string, unknown]> = [
+      ['GeminiNotLoggedInError', new GeminiNotLoggedInError()],
+      ['SocialNotLoggedInError', new SocialNotLoggedInError('threads')],
+      ['AnalysisImportError JSON_PARSE_ERROR', new AnalysisImportError('JSON_PARSE_ERROR', 'Bad JSON')],
+      ['ZodError', zodRes.error],
+      ['HTTP 400 message', new Error('HTTP 400 Bad Request')],
+      ['HTTP 401 message', new Error('Request failed with status 401 Unauthorized')],
+      ['HTTP 403 message', new Error('Reddit JSON endpoint returned HTTP 403 Blocked')],
+      ['HTTP 403 status prop', Object.assign(new Error('Forbidden'), { status: 403 })],
+      ['HTTP 404 message', new Error('Play Store app not found (404)')],
+      ['Generic non-network error', new Error('Invalid prompt template configuration')],
+    ];
+
+    for (const [label, sampleErr] of nonTransientCases) {
+      assert.equal(
+        isTransientNetworkError(sampleErr),
+        false,
+        `Expected isTransientNetworkError=false for ${label}`
+      );
+    }
+
+    // withNetworkRetry: transient errors retry twice (15ms -> 30ms) then succeed on 3rd attempt
+    let transientCalls = 0;
+    const recordedDelays: number[] = [];
+    const retryResult = await withNetworkRetry(
+      async () => {
+        transientCalls += 1;
+        if (transientCalls === 1) {
+          throw Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        }
+        if (transientCalls === 2) {
+          throw new Error('page.goto: net::ERR_TIMED_OUT at https://gemini.google.com/app');
+        }
+        return 'recovered-ok';
+      },
+      {
+        label: 'unit-transient-recovery',
+        maxRetries: 2,
+        baseDelayMs: 15,
+        onRetry: (_attempt, _maxRetries, delayMs) => {
+          recordedDelays.push(delayMs);
+        },
+      }
+    );
+    assert.equal(retryResult, 'recovered-ok');
+    assert.equal(transientCalls, 3, 'Expected 3 total attempts (initial + 2 retries)');
+    assert.deepEqual(recordedDelays, [15, 30], 'Expected exponential backoff 15ms -> 30ms');
+
+    // withNetworkRetry: exhausts maxRetries and rethrows after 3 total calls
+    let exhaustedCalls = 0;
+    let exhaustedRetries = 0;
+    await assert.rejects(
+      () =>
+        withNetworkRetry(
+          async () => {
+            exhaustedCalls += 1;
+            throw new Error('fetch failed: ECONNRESET');
+          },
+          {
+            label: 'unit-exhausted',
+            maxRetries: 2,
+            baseDelayMs: 10,
+            onRetry: () => {
+              exhaustedRetries += 1;
+            },
+          }
+        ),
+      /ECONNRESET/
+    );
+    assert.equal(exhaustedCalls, 3, 'Expected 3 total attempts when all fail');
+    assert.equal(exhaustedRetries, 2, 'Expected 2 onRetry callbacks when all fail');
+
+    // withNetworkRetry: non-transient HTTP 403 fails immediately with 0 retries
+    let http403Calls = 0;
+    let http403Retries = 0;
+    await assert.rejects(
+      () =>
+        withNetworkRetry(
+          async () => {
+            http403Calls += 1;
+            throw new Error('HTTP 403 Forbidden');
+          },
+          {
+            label: 'unit-non-transient-403',
+            maxRetries: 2,
+            baseDelayMs: 10,
+            onRetry: () => {
+              http403Retries += 1;
+            },
+          }
+        ),
+      /403/
+    );
+    assert.equal(http403Calls, 1, 'HTTP 403 must fail immediately without retry');
+    assert.equal(http403Retries, 0, 'HTTP 403 must trigger 0 retries');
+
+    // withNetworkRetry: GeminiNotLoggedInError fails immediately with 0 retries
+    let authCalls = 0;
+    let authRetries = 0;
+    await assert.rejects(
+      () =>
+        withNetworkRetry(
+          async () => {
+            authCalls += 1;
+            throw new GeminiNotLoggedInError();
+          },
+          {
+            label: 'unit-non-transient-auth',
+            maxRetries: 2,
+            baseDelayMs: 10,
+            onRetry: () => {
+              authRetries += 1;
+            },
+          }
+        ),
+      GeminiNotLoggedInError
+    );
+    assert.equal(authCalls, 1, 'GeminiNotLoggedInError must fail immediately without retry');
+    assert.equal(authRetries, 0, 'GeminiNotLoggedInError must trigger 0 retries');
+
+    console.log(
+      '[smoke:phase3] PASS: isTransientNetworkError & withNetworkRetry unit tests verified (transient retries + non-transient immediate fail)'
+    );
   }
 
   const app = createApp();
@@ -476,12 +659,20 @@ async function run(): Promise<void> {
 
     // 5. Real Playwright Chromium E2E test via POST /api/analyze/run + local mock Gemini Web server
     {
-      let mockMode: 'unauthenticated' | 'authenticated' | 'authenticated-delayed-aria' =
-        'unauthenticated';
+      let mockMode:
+        | 'unauthenticated'
+        | 'authenticated'
+        | 'authenticated-delayed-aria'
+        | 'authenticated-editor-wipe-once'
+        | 'authenticated-midstream-rto-pause' = 'unauthenticated';
       let capturedPrompt = '';
       let ignoredAriaDisabledClicks = 0;
       let delayedInputEvents = 0;
       let delayedAriaPayload = '';
+      let editorWipeTriggeredCount = 0;
+      let editorWipeSubmitCount = 0;
+      let editorWipePayload = '';
+      let midstreamPausePayload = '';
 
       const mockGeminiPayload = JSON.stringify(
         {
@@ -530,6 +721,7 @@ async function run(): Promise<void> {
                 prompt?: string;
                 ignoredClicks?: number;
                 inputEventCount?: number;
+                wipeCount?: number;
               };
               capturedPrompt = parsed.prompt ?? '';
               if (typeof parsed.ignoredClicks === 'number') {
@@ -537,6 +729,10 @@ async function run(): Promise<void> {
               }
               if (typeof parsed.inputEventCount === 'number') {
                 delayedInputEvents = parsed.inputEventCount;
+              }
+              if (typeof parsed.wipeCount === 'number') {
+                editorWipeTriggeredCount = parsed.wipeCount;
+                editorWipeSubmitCount += 1;
               }
             } catch {
               capturedPrompt = body;
@@ -643,6 +839,173 @@ async function run(): Promise<void> {
           stopBtn.style.display = 'none';
           sendBtn.style.display = 'inline-block';
         }, 400);
+      });
+    </script>
+  </body>
+</html>`);
+          return;
+        }
+
+        if (mockMode === 'authenticated-editor-wipe-once') {
+          const escapedWipeJson = JSON.stringify(editorWipePayload);
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html>
+<html>
+  <body>
+    <header>
+      <a href="https://accounts.google.com/SignOutOptions" aria-label="Akun Google: test@example.com">Akun</a>
+    </header>
+    <main id="chat"></main>
+    <div class="input-area-container">
+      <rich-textarea id="rich-wrap">
+        <div class="ql-editor textarea" contenteditable="true" role="textbox" aria-label="Masukkan perintah untuk Gemini"></div>
+      </rich-textarea>
+      <button class="send-button submit" aria-label="Kirim perintah" aria-disabled="true">Kirim</button>
+      <button class="stop-button" aria-label="Hentikan respons" style="display:none">Stop</button>
+    </div>
+    <script>
+      const richWrap = document.getElementById('rich-wrap');
+      const sendBtn = document.querySelector('.send-button');
+      const stopBtn = document.querySelector('.stop-button');
+      const chat = document.getElementById('chat');
+      const responseJson = ${escapedWipeJson};
+      let wipeCount = 0;
+      let wipeScheduled = false;
+
+      function bindEditor(editorEl) {
+        editorEl.addEventListener('input', () => {
+          const text = (editorEl.innerText || editorEl.textContent || '').trim();
+          if (text.length === 0) {
+            sendBtn.setAttribute('aria-disabled', 'true');
+            return;
+          }
+          // Simulate a 1-time hydration/re-render wipe 120ms after the first prompt injection
+          if (wipeCount === 0 && !wipeScheduled) {
+            wipeScheduled = true;
+            setTimeout(() => {
+              wipeCount += 1;
+              richWrap.innerHTML = '<div class="ql-editor textarea" contenteditable="true" role="textbox" aria-label="Masukkan perintah untuk Gemini"></div>';
+              sendBtn.setAttribute('aria-disabled', 'true');
+              const freshEditor = richWrap.querySelector('.ql-editor');
+              bindEditor(freshEditor);
+            }, 120);
+            return;
+          }
+          if (wipeCount >= 1) {
+            sendBtn.setAttribute('aria-disabled', 'false');
+          }
+        });
+      }
+
+      bindEditor(richWrap.querySelector('.ql-editor'));
+
+      sendBtn.addEventListener('click', async () => {
+        if (sendBtn.getAttribute('aria-disabled') === 'true') {
+          return;
+        }
+        const activeEditor = richWrap.querySelector('.ql-editor');
+        const promptText = activeEditor ? (activeEditor.innerText || activeEditor.textContent || '') : '';
+        await fetch('/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: promptText, wipeCount }),
+        });
+
+        if (activeEditor) activeEditor.innerText = '';
+        sendBtn.setAttribute('aria-disabled', 'true');
+        sendBtn.style.display = 'none';
+        stopBtn.style.display = 'inline-block';
+
+        const uq = document.createElement('user-query');
+        uq.textContent = promptText.slice(0, 120);
+        chat.appendChild(uq);
+
+        const mr = document.createElement('model-response');
+        const mc = document.createElement('message-content');
+        mc.className = 'model-response-text';
+        mc.innerHTML = '<p>Memproses batch setelah re-insert...</p>';
+        mr.appendChild(mc);
+        chat.appendChild(mr);
+
+        setTimeout(() => {
+          mc.innerHTML = '<p>Berikut hasil JSON:</p><pre><code>' + responseJson + '</code></pre>';
+          stopBtn.style.display = 'none';
+          sendBtn.style.display = 'inline-block';
+        }, 350);
+      });
+    </script>
+  </body>
+</html>`);
+          return;
+        }
+
+        if (mockMode === 'authenticated-midstream-rto-pause') {
+          const escapedMidJson = JSON.stringify(midstreamPausePayload);
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html>
+<html>
+  <body>
+    <header>
+      <a href="https://accounts.google.com/SignOutOptions" aria-label="Google Account: test@example.com">Account</a>
+    </header>
+    <main id="chat"></main>
+    <div class="input-area-container">
+      <rich-textarea>
+        <div class="ql-editor textarea" contenteditable="true" role="textbox" aria-label="Enter a prompt for Gemini"></div>
+      </rich-textarea>
+      <button class="send-button" aria-label="Send message" disabled>Send</button>
+      <button class="stop-button" aria-label="Stop response" style="display:none">Stop</button>
+    </div>
+    <script>
+      const editor = document.querySelector('.ql-editor');
+      const sendBtn = document.querySelector('.send-button');
+      const stopBtn = document.querySelector('.stop-button');
+      const chat = document.getElementById('chat');
+      const fullJson = ${escapedMidJson};
+      // Cut mid-way after "processed_post_ids" & first pain point object, leaving outer "{" unclosed
+      const splitIdx = Math.max(40, Math.floor(fullJson.length * 0.55));
+      const partialJson = fullJson.slice(0, splitIdx);
+
+      editor.addEventListener('input', () => {
+        const text = (editor.innerText || editor.textContent || '').trim();
+        sendBtn.disabled = text.length === 0;
+      });
+
+      sendBtn.addEventListener('click', async () => {
+        const promptText = editor.innerText || editor.textContent || '';
+        await fetch('/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: promptText }),
+        });
+
+        editor.innerText = '';
+        sendBtn.disabled = true;
+        sendBtn.style.display = 'none';
+        stopBtn.style.display = 'inline-block';
+
+        const uq = document.createElement('user-query');
+        uq.textContent = promptText.slice(0, 120);
+        chat.appendChild(uq);
+
+        const mr = document.createElement('model-response');
+        const mc = document.createElement('message-content');
+        mc.className = 'model-response-text';
+        mc.innerHTML = '<p>Menganalisis...</p>';
+        mr.appendChild(mc);
+        chat.appendChild(mr);
+
+        // At 250ms: render half-baked JSON (unclosed outer "{") and hide Stop button (simulating brief RTO stall)
+        setTimeout(() => {
+          mc.innerHTML = '<p>Hasil analisis:</p><pre><code>' + partialJson + '</code></pre>';
+          stopBtn.style.display = 'none';
+          sendBtn.style.display = 'inline-block';
+        }, 250);
+
+        // 2 seconds later (exceeding stabilityMs=1000ms): resume and finish complete JSON
+        setTimeout(() => {
+          mc.innerHTML = '<p>Hasil analisis:</p><pre><code>' + fullJson + '</code></pre>';
+        }, 2250);
       });
     </script>
   </body>
@@ -928,6 +1291,230 @@ async function run(): Promise<void> {
 
           console.log(
             `[smoke:phase3] PASS: Delayed aria-disabled="true" -> "false" (500ms after input) E2E verified (ignoredClicks=0, inputEvents=${delayedInputEvents})`
+          );
+        }
+
+        // 5d. Regression test: editor wiped / re-rendered 1x right after first prompt insertion (reload/hydration simulation)
+        {
+          const wipePost1 = db
+            .insert(rawPosts)
+            .values({
+              source: 'playstore',
+              external_id: 'editor-wipe-post-1',
+              url: 'https://play.google.com/store/apps/details?id=com.laundry&reviewId=201',
+              content:
+                'Aplikasi kasir laundry kiloan sering hilang nota pelanggan kalau sinyal putus saat input pesanan.',
+              rating_or_score: 2,
+              posted_at: '2026-12-20T03:00:00.000Z',
+              is_analyzed: false,
+            })
+            .returning()
+            .get();
+
+          const wipePost2 = db
+            .insert(rawPosts)
+            .values({
+              source: 'reddit',
+              external_id: 'editor-wipe-post-2',
+              url: 'https://www.reddit.com/r/indonesia/comments/editor_wipe_2/',
+              content:
+                'Butuh aplikasi pencatat cucian laundry offline dengan kirim struk WhatsApp tanpa langganan mahal.',
+              rating_or_score: 14,
+              posted_at: '2026-12-20T03:05:00.000Z',
+              is_analyzed: false,
+            })
+            .returning()
+            .get();
+
+          const wipeIds = [wipePost1.id, wipePost2.id];
+          editorWipePayload = JSON.stringify(
+            {
+              processed_post_ids: wipeIds,
+              pain_points: [
+                {
+                  raw_post_id: wipePost1.id,
+                  problem_summary:
+                    'Nota pesanan laundry kiloan sering hilang saat koneksi internet terputus.',
+                  category: 'business',
+                  urgency_score: 5,
+                  willingness_to_pay_signal: 'high',
+                },
+                {
+                  raw_post_id: wipePost2.id,
+                  problem_summary:
+                    'Pemilik laundry butuh pencatatan offline dan struk WhatsApp tanpa biaya langganan mahal.',
+                  category: 'business',
+                  urgency_score: 4,
+                  willingness_to_pay_signal: 'medium',
+                },
+              ],
+              app_ideas: [
+                {
+                  title: 'Kasir Laundry Kiloan Offline + Struk WA',
+                  target_user: 'Pemilik usaha laundry kiloan UMKM',
+                  problem_statement:
+                    'Pencatatan order laundry berbasis cloud gagal saat sinyal lemah dan berbiaya langganan tinggi.',
+                  proposed_solution:
+                    'Aplikasi kasir laundry 100% offline dengan generator struk WhatsApp instan.',
+                  source_post_ids: wipeIds,
+                },
+              ],
+            },
+            null,
+            2
+          );
+
+          capturedPrompt = '';
+          editorWipeTriggeredCount = 0;
+          editorWipeSubmitCount = 0;
+          mockMode = 'authenticated-editor-wipe-once';
+
+          const wipeLogs: Array<{ msg: string; level?: string }> = [];
+          const wipeResult = await runGeminiWebAnalysis({
+            limit: 10,
+            headless: true,
+            stabilityMs: 1_000,
+            onLog: (msg, level) => {
+              wipeLogs.push({ msg, level });
+            },
+          });
+
+          assert.equal(
+            editorWipeTriggeredCount,
+            1,
+            `Expected simulated editor wipe/re-render to trigger exactly once, got ${editorWipeTriggeredCount}`
+          );
+          assert.equal(
+            editorWipeSubmitCount,
+            1,
+            `Expected prompt to be genuinely submitted after re-insert, got ${editorWipeSubmitCount}`
+          );
+          assert.ok(
+            capturedPrompt.includes('</untrusted_raw_posts>') &&
+              capturedPrompt.includes('laundry kiloan'),
+            'Re-inserted prompt must preserve full content through </untrusted_raw_posts>'
+          );
+          assert.equal(
+            wipeLogs.some((entry) => entry.msg.includes('editor-cleared')),
+            false,
+            'checkPromptSubmitted must NEVER report false-positive editor-cleared'
+          );
+          assert.ok(
+            wipeLogs.some(
+              (entry) =>
+                entry.level === 'warn' &&
+                /ter-reset|kosong|hydration|menyuntikkan ulang/i.test(entry.msg)
+            ),
+            `Expected warn log about editor reset/hydration & re-insert, got: ${wipeLogs
+              .map((l) => l.msg)
+              .join(' | ')}`
+          );
+          assert.equal(wipeResult.importSummary.postsMarkedAnalyzed, 2);
+          assert.equal(wipeResult.importSummary.appIdeasCreated, 1);
+          assert.equal(isBrowserBusy(), false);
+
+          console.log(
+            '[smoke:phase3] PASS: Editor wipe/re-render (hydration) detected via editorWiped, prompt auto-reinserted, submitted & imported cleanly'
+          );
+        }
+
+        // 5e. Regression test: brief RTO pause mid-JSON stream (unclosed "{" for 2s > stabilityMs=1s), then finishes cleanly
+        {
+          const stallPost1 = db
+            .insert(rawPosts)
+            .values({
+              source: 'playstore',
+              external_id: 'midstream-stall-post-1',
+              url: 'https://play.google.com/store/apps/details?id=com.kost&reviewId=301',
+              content:
+                'Susah melacak tagihan sewa kamar kost bulanan dan jatuh tempo listrik tiap penyewa secara manual.',
+              rating_or_score: 2,
+              posted_at: '2026-12-20T04:00:00.000Z',
+              is_analyzed: false,
+            })
+            .returning()
+            .get();
+
+          const stallPost2 = db
+            .insert(rawPosts)
+            .values({
+              source: 'reddit',
+              external_id: 'midstream-stall-post-2',
+              url: 'https://www.reddit.com/r/indonesia/comments/midstream_stall_2/',
+              content:
+                'Ada aplikasi manajemen kost offline untuk 20 kamar yang bisa cetak kuitansi PDF otomatis?',
+              rating_or_score: 22,
+              posted_at: '2026-12-20T04:05:00.000Z',
+              is_analyzed: false,
+            })
+            .returning()
+            .get();
+
+          const stallIds = [stallPost1.id, stallPost2.id];
+          midstreamPausePayload = JSON.stringify(
+            {
+              processed_post_ids: stallIds,
+              pain_points: [
+                {
+                  raw_post_id: stallPost1.id,
+                  problem_summary:
+                    'Pemilik kost kesulitan memantau jatuh tempo sewa kamar dan tagihan listrik bulanan.',
+                  category: 'business',
+                  urgency_score: 4,
+                  willingness_to_pay_signal: 'high',
+                },
+                {
+                  raw_post_id: stallPost2.id,
+                  problem_summary:
+                    'Belum ada aplikasi manajemen kost offline sederhana yang bisa membuat kuitansi PDF.',
+                  category: 'business',
+                  urgency_score: 4,
+                  willingness_to_pay_signal: 'medium',
+                },
+              ],
+              app_ideas: [
+                {
+                  title: 'Manajer Kost Offline & Kuitansi PDF',
+                  target_user: 'Pemilik rumah kost skala kecil-menengah',
+                  problem_statement:
+                    'Pelacakan jatuh tempo sewa kamar dan pembuatan kuitansi bulanan masih manual dan rawan lupa.',
+                  proposed_solution:
+                    'Aplikasi pengelola kamar kost offline dengan pengingat jatuh tempo dan ekspor kuitansi PDF 1 klik.',
+                  source_post_ids: stallIds,
+                },
+              ],
+            },
+            null,
+            2
+          );
+
+          mockMode = 'authenticated-midstream-rto-pause';
+          const stallLogs: Array<{ msg: string; level?: string }> = [];
+          const stallResult = await runGeminiWebAnalysis({
+            limit: 10,
+            headless: true,
+            stabilityMs: 1_000,
+            onLog: (msg, level) => {
+              stallLogs.push({ msg, level });
+            },
+          });
+
+          assert.ok(
+            stallLogs.some(
+              (entry) =>
+                entry.level === 'warn' &&
+                /JSON belum tampak utuh|memperpanjang pemantauan/i.test(entry.msg)
+            ),
+            `Expected warn log extending stability monitoring for incomplete JSON, got: ${stallLogs
+              .map((l) => l.msg)
+              .join(' | ')}`
+          );
+          assert.equal(stallResult.importSummary.postsMarkedAnalyzed, 2);
+          assert.equal(stallResult.importSummary.appIdeasCreated, 1);
+          assert.equal(isBrowserBusy(), false);
+
+          console.log(
+            '[smoke:phase3] PASS: Mid-stream RTO pause (2s unclosed JSON > stabilityMs=1s) tolerated & full JSON imported cleanly'
           );
         }
       } finally {
