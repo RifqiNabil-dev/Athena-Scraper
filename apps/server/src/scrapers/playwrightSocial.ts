@@ -3,7 +3,12 @@ import { chromium, type BrowserContext, type Page, type Response } from 'playwri
 import { env } from '../config/env.js';
 import { getBrowserProfilePath, resolveBrowserProfilePath } from '../config/paths.js';
 import { withBrowserLock } from '../services/browserLock.js';
-import type { NormalizedRawPost, ScrapeLogger } from './types.js';
+import {
+  DEFAULT_EARLY_STOP_DUPLICATES,
+  type NormalizedRawPost,
+  type ScrapeDedupeStats,
+  type ScrapeLogger,
+} from './types.js';
 
 export type SocialPlatform = 'threads' | 'x';
 export type SocialLoginPlatform = SocialPlatform | 'reddit';
@@ -29,6 +34,9 @@ export interface SocialScrapeOptions {
   minScrollDelayMs?: number;
   maxScrollDelayMs?: number;
   maxScrollRounds?: number;
+  existingIds?: ReadonlySet<string>;
+  earlyStopDuplicates?: number;
+  dedupeStats?: ScrapeDedupeStats;
   onLog?: ScrapeLogger;
 }
 
@@ -1286,6 +1294,12 @@ export async function scrapeSocial(
 
   const requestedMax = options.maxItems;
   const maxItems = clampSocialMaxItems(requestedMax);
+  const existingIds = options.existingIds;
+  const dedupeStats = options.dedupeStats;
+  const earlyStopDuplicates =
+    options.earlyStopDuplicates !== undefined && Number.isFinite(options.earlyStopDuplicates)
+      ? Math.max(0, Math.trunc(options.earlyStopDuplicates))
+      : DEFAULT_EARLY_STOP_DUPLICATES;
   const headless = options.headless ?? env.PLAYWRIGHT_HEADLESS;
   const minScrollDelayMs = Math.max(
     500,
@@ -1332,6 +1346,9 @@ export async function scrapeSocial(
         page = context.pages()[0] ?? (await context.newPage());
 
         const collected = new Map<string, NormalizedRawPost>();
+        const seenExistingIds = new Set<string>();
+        let consecutiveExisting = 0;
+        let stoppedEarly = false;
         const networkBuffer: NormalizedRawPost[] = [];
         const pendingResponseTasks = new Set<Promise<void>>();
         let matchedJsonResponsesCount = 0;
@@ -1409,17 +1426,37 @@ export async function scrapeSocial(
           }
         }
 
-        const absorbNetworkPosts = (): number => {
+        const absorbNetworkPosts = (): { added: number; skipped: number } => {
           let added = 0;
-          while (networkBuffer.length > 0 && collected.size < maxItems) {
+          let skipped = 0;
+          while (networkBuffer.length > 0 && collected.size < maxItems && !stoppedEarly) {
             const item = networkBuffer.shift();
             if (!item || collected.has(item.external_id)) continue;
+            if (existingIds?.has(item.external_id)) {
+              if (!seenExistingIds.has(item.external_id)) {
+                seenExistingIds.add(item.external_id);
+                if (dedupeStats) {
+                  dedupeStats.skippedExisting += 1;
+                }
+                skipped += 1;
+                consecutiveExisting += 1;
+                if (earlyStopDuplicates > 0 && consecutiveExisting >= earlyStopDuplicates) {
+                  if (dedupeStats) {
+                    dedupeStats.stoppedEarly = true;
+                  }
+                  stoppedEarly = true;
+                  break;
+                }
+              }
+              continue;
+            }
+            consecutiveExisting = 0;
             collected.set(item.external_id, item);
             networkExtractedCount += 1;
             added += 1;
           }
           networkBuffer.length = 0;
-          return added;
+          return { added, skipped };
         };
 
         let stagnantRounds = 0;
@@ -1431,14 +1468,34 @@ export async function scrapeSocial(
             ]);
           }
 
-          const netAdded = absorbNetworkPosts();
+          const { added: netAdded, skipped: netSkipped } = absorbNetworkPosts();
 
           let domAdded = 0;
-          if (collected.size < maxItems && (netAdded === 0 || round > 0)) {
+          let domSkipped = 0;
+          if (!stoppedEarly && collected.size < maxItems && (netAdded === 0 || round > 0)) {
             const domItems = await extractSocialPostsFromDom(page, platform);
             for (const item of domItems) {
-              if (collected.size >= maxItems) break;
+              if (collected.size >= maxItems || stoppedEarly) break;
               if (collected.has(item.external_id)) continue;
+              if (existingIds?.has(item.external_id)) {
+                if (!seenExistingIds.has(item.external_id)) {
+                  seenExistingIds.add(item.external_id);
+                  if (dedupeStats) {
+                    dedupeStats.skippedExisting += 1;
+                  }
+                  domSkipped += 1;
+                  consecutiveExisting += 1;
+                  if (earlyStopDuplicates > 0 && consecutiveExisting >= earlyStopDuplicates) {
+                    if (dedupeStats) {
+                      dedupeStats.stoppedEarly = true;
+                    }
+                    stoppedEarly = true;
+                    break;
+                  }
+                }
+                continue;
+              }
+              consecutiveExisting = 0;
               collected.set(item.external_id, item);
               domFallbackCount += 1;
               domAdded += 1;
@@ -1446,7 +1503,11 @@ export async function scrapeSocial(
           }
 
           const sampleJsonPaths =
-            platform === 'x' && round === 0 && netAdded === 0 && matchedJsonResponsesCount > 0
+            platform === 'x' &&
+            round === 0 &&
+            netAdded === 0 &&
+            netSkipped === 0 &&
+            matchedJsonResponsesCount > 0
               ? [
                   ...matchedJsonPathnames.filter((p) => /search|timeline/i.test(p)),
                   ...matchedJsonPathnames.filter((p) => !/search|timeline/i.test(p)),
@@ -1454,10 +1515,11 @@ export async function scrapeSocial(
               : [];
 
           const roundAdded = netAdded + domAdded;
-          if (roundAdded > 0) {
+          const roundSkipped = netSkipped + domSkipped;
+          if (roundAdded > 0 || roundSkipped > 0) {
             stagnantRounds = 0;
             log(
-              `[${platform}] Round ${round}: +${roundAdded} post (network=${netAdded}, dom=${domAdded}, total=${collected.size}/${maxItems})`,
+              `[${platform}] Round ${round}: +${roundAdded} post (network=${netAdded}, dom=${domAdded}${roundSkipped > 0 ? `, skippedExisting=${roundSkipped}` : ''}, total=${collected.size}/${maxItems})`,
               'info'
             );
             if (sampleJsonPaths.length > 0) {
@@ -1504,6 +1566,20 @@ export async function scrapeSocial(
                 }
               );
             }
+          }
+
+          if (stoppedEarly) {
+            log(
+              `[${platform}] Scroll dihentikan lebih awal setelah bertemu ${consecutiveExisting} postingan lama berturut-turut (batas earlyStop=${earlyStopDuplicates}).`,
+              'info',
+              {
+                consecutiveExisting,
+                earlyStopDuplicates,
+                skippedExisting: dedupeStats?.skippedExisting ?? seenExistingIds.size,
+                collected: collected.size,
+              }
+            );
+            break;
           }
 
           if (collected.size >= maxItems) {

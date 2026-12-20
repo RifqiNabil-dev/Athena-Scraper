@@ -65,6 +65,7 @@ interface SchedulerDraft {
   redditSort: 'relevance' | 'hot' | 'top' | 'new' | 'comments';
   redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
   maxItems: number;
+  skipExisting: boolean;
   autoAnalyze: boolean;
   analyzeLimit: number;
 }
@@ -85,6 +86,7 @@ function configToDraft(cfg: SchedulerConfig): SchedulerDraft {
     redditSort: cfg.redditSort,
     redditTimeFilter: cfg.redditTimeFilter,
     maxItems: cfg.maxItems,
+    skipExisting: cfg.skipExisting ?? true,
     autoAnalyze: cfg.autoAnalyze,
     analyzeLimit: cfg.analyzeLimit,
   };
@@ -105,6 +107,7 @@ const INITIAL_DRAFT: SchedulerDraft = {
   redditSort: 'new',
   redditTimeFilter: 'week',
   maxItems: 50,
+  skipExisting: true,
   autoAnalyze: true,
   analyzeLimit: GEMINI_DEFAULT_BATCH,
 };
@@ -175,6 +178,7 @@ export function SchedulerPanel({
       redditSort: merged.redditSort,
       redditTimeFilter: merged.redditTimeFilter,
       maxItems: Math.max(1, Math.min(upperMax, Math.trunc(merged.maxItems) || 50)),
+      skipExisting: merged.skipExisting,
       autoAnalyze: merged.autoAnalyze,
       analyzeLimit: Math.max(
         GEMINI_MIN_BATCH,
@@ -523,6 +527,20 @@ export function SchedulerPanel({
                   </NeoBadge>
                 </div>
               ) : null}
+            </div>
+
+            <div className="rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-3 py-2">
+              <NeoToggle
+                id="scheduler-skip-existing-toggle"
+                checked={draft.skipExisting}
+                onChange={(checked) => {
+                  setDraft((prev) => ({ ...prev, skipExisting: checked }));
+                  setFeedback(null);
+                }}
+                label="Lewati Postingan Lama"
+                description="Hemat waktu & kuota jadwal rutin"
+                accent="mint"
+              />
             </div>
             </div>
           </section>

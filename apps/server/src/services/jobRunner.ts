@@ -15,27 +15,40 @@ import {
   scrapeReddit,
   type RedditScrapeOptions,
 } from '../scrapers/reddit.js';
-import type {
-  LogLevel,
-  NormalizedRawPost,
-  ScrapeSource,
+import {
+  DEFAULT_EARLY_STOP_DUPLICATES,
+  type LogLevel,
+  type NormalizedRawPost,
+  type ScrapeDedupeStats,
+  type ScrapeSource,
 } from '../scrapers/types.js';
 
 export interface PlayStoreJobInput
-  extends Omit<PlayStoreScrapeOptions, 'onLog'> {
+  extends Omit<PlayStoreScrapeOptions, 'onLog' | 'existingIds' | 'dedupeStats'> {
   source: 'playstore';
+  skipExisting?: boolean;
+  earlyStopDuplicates?: number;
 }
 
-export interface RedditJobInput extends Omit<RedditScrapeOptions, 'onLog'> {
+export interface RedditJobInput
+  extends Omit<RedditScrapeOptions, 'onLog' | 'existingIds' | 'dedupeStats'> {
   source: 'reddit';
+  skipExisting?: boolean;
+  earlyStopDuplicates?: number;
 }
 
-export interface ThreadsJobInput extends Omit<SocialScrapeOptions, 'platform' | 'onLog'> {
+export interface ThreadsJobInput
+  extends Omit<SocialScrapeOptions, 'platform' | 'onLog' | 'existingIds' | 'dedupeStats'> {
   source: 'threads';
+  skipExisting?: boolean;
+  earlyStopDuplicates?: number;
 }
 
-export interface XJobInput extends Omit<SocialScrapeOptions, 'platform' | 'onLog'> {
+export interface XJobInput
+  extends Omit<SocialScrapeOptions, 'platform' | 'onLog' | 'existingIds' | 'dedupeStats'> {
   source: 'x';
+  skipExisting?: boolean;
+  earlyStopDuplicates?: number;
 }
 
 export type SocialJobInput = ThreadsJobInput | XJobInput;
@@ -59,6 +72,7 @@ export interface JobStatusPayload {
   items_found: number;
   inserted_count?: number;
   duplicate_count?: number;
+  stopped_early?: boolean;
   error?: string;
   finished_at: string | null;
 }
@@ -73,6 +87,7 @@ jobEvents.setMaxListeners(100);
 let logSeq = 0;
 const globalLogs: JobLogEntry[] = [];
 const perJobLogs = new Map<number, JobLogEntry[]>();
+const perJobTerminalStatus = new Map<number, JobStatusPayload>();
 
 export function emitJobLog(
   jobId: number | null,
@@ -121,8 +136,21 @@ export function emitJobLog(
 }
 
 export function emitJobStatus(payload: JobStatusPayload): void {
+  if (payload.status === 'completed' || payload.status === 'failed') {
+    perJobTerminalStatus.set(payload.jobId, payload);
+    if (perJobTerminalStatus.size > MAX_TRACKED_JOBS) {
+      const oldestKey = perJobTerminalStatus.keys().next().value;
+      if (oldestKey !== undefined) {
+        perJobTerminalStatus.delete(oldestKey);
+      }
+    }
+  }
   jobEvents.emit(`job:${payload.jobId}:status`, payload);
   jobEvents.emit('global:status', payload);
+}
+
+export function getJobTerminalStatus(jobId: number): JobStatusPayload | undefined {
+  return perJobTerminalStatus.get(jobId);
 }
 
 export function getJobLogs(jobId: number): JobLogEntry[] {
@@ -150,6 +178,22 @@ function formatQueryOrTarget(input: RunJobInput): string {
   if (subs.length > 0) parts.push(`r/${subs.join(',')}`);
   if (query) parts.push(query);
   return parts.join(' | ') || 'reddit';
+}
+
+export function loadExistingExternalIds(source: ScrapeSource): Set<string> {
+  const rows = db
+    .select({ external_id: rawPosts.external_id })
+    .from(rawPosts)
+    .where(eq(rawPosts.source, source))
+    .all();
+
+  const existingIds = new Set<string>();
+  for (const row of rows) {
+    if (row.external_id) {
+      existingIds.add(row.external_id);
+    }
+  }
+  return existingIds;
 }
 
 function saveRawPostsWithDedupe(
@@ -250,6 +294,32 @@ async function runJobInBackground(
   };
 
   try {
+    const skipExisting = input.skipExisting !== false;
+    const earlyStopDuplicates =
+      input.earlyStopDuplicates !== undefined && Number.isFinite(input.earlyStopDuplicates)
+        ? Math.max(0, Math.trunc(input.earlyStopDuplicates))
+        : DEFAULT_EARLY_STOP_DUPLICATES;
+    const dedupeStats: ScrapeDedupeStats = {
+      skippedExisting: 0,
+      stoppedEarly: false,
+    };
+    const existingIds = skipExisting ? loadExistingExternalIds(input.source) : undefined;
+
+    if (skipExisting && existingIds && existingIds.size > 0) {
+      onLog(
+        `Smart dedupe aktif: ${existingIds.size} ID lama dimuat dari SQLite (earlyStop=${earlyStopDuplicates})`,
+        'info'
+      );
+    }
+
+    const dedupeOptions = skipExisting
+      ? {
+          existingIds,
+          earlyStopDuplicates,
+          dedupeStats,
+        }
+      : {};
+
     let items: NormalizedRawPost[];
     if (input.source === 'playstore') {
       items = await scrapePlayStore({
@@ -262,6 +332,7 @@ async function runJobInBackground(
         ratings: input.ratings,
         maxItems: input.maxItems,
         maxApps: input.maxApps,
+        ...dedupeOptions,
         onLog,
       });
     } else if (input.source === 'threads' || input.source === 'x') {
@@ -273,6 +344,7 @@ async function runJobInBackground(
         minScrollDelayMs: input.minScrollDelayMs,
         maxScrollDelayMs: input.maxScrollDelayMs,
         maxScrollRounds: input.maxScrollRounds,
+        ...dedupeOptions,
         onLog,
       });
     } else {
@@ -284,15 +356,17 @@ async function runJobInBackground(
         timeFilter: input.timeFilter,
         maxItems: input.maxItems,
         userAgent: input.userAgent,
+        ...dedupeOptions,
         onLog,
       });
     }
 
-    const { insertedCount, duplicateCount } = saveRawPostsWithDedupe(
+    const { insertedCount, duplicateCount: dbDuplicateCount } = saveRawPostsWithDedupe(
       jobId,
       input.source,
       items
     );
+    const totalDuplicateCount = dedupeStats.skippedExisting + dbDuplicateCount;
 
     const finishedAt = new Date().toISOString();
     db.update(scrapeJobs)
@@ -304,15 +378,22 @@ async function runJobInBackground(
       .where(eq(scrapeJobs.id, jobId))
       .run();
 
+    const earlyStopSuffix = dedupeStats.stoppedEarly
+      ? ' (berhenti lebih awal karena bertemu duplikat beruntun)'
+      : '';
+
     emitJobLog(
       jobId,
       input.source,
-      `Job #${jobId} completed: ${items.length} found, ${insertedCount} new inserted, ${duplicateCount} duplicates skipped`,
+      `Job #${jobId} completed: ${items.length} found, ${insertedCount} new inserted, ${totalDuplicateCount} duplicates skipped${earlyStopSuffix}`,
       'success',
       {
         items_found: items.length,
         inserted_count: insertedCount,
-        duplicate_count: duplicateCount,
+        duplicate_count: totalDuplicateCount,
+        skipped_existing: dedupeStats.skippedExisting,
+        db_duplicates: dbDuplicateCount,
+        stopped_early: dedupeStats.stoppedEarly,
       }
     );
 
@@ -322,7 +403,8 @@ async function runJobInBackground(
       status: 'completed',
       items_found: items.length,
       inserted_count: insertedCount,
-      duplicate_count: duplicateCount,
+      duplicate_count: totalDuplicateCount,
+      stopped_early: dedupeStats.stoppedEarly,
       finished_at: finishedAt,
     };
 

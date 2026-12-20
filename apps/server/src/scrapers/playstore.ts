@@ -1,4 +1,9 @@
-import type { NormalizedRawPost, ScrapeLogger } from './types.js';
+import {
+  DEFAULT_EARLY_STOP_DUPLICATES,
+  type NormalizedRawPost,
+  type ScrapeDedupeStats,
+  type ScrapeLogger,
+} from './types.js';
 
 export interface PlayStoreScrapeOptions {
   target: string;
@@ -10,6 +15,9 @@ export interface PlayStoreScrapeOptions {
   ratings?: number[];
   maxItems?: number;
   maxApps?: number;
+  existingIds?: ReadonlySet<string>;
+  earlyStopDuplicates?: number;
+  dedupeStats?: ScrapeDedupeStats;
   onLog?: ScrapeLogger;
 }
 
@@ -286,6 +294,12 @@ export async function scrapePlayStore(
 
   const results: NormalizedRawPost[] = [];
   const seenIds = new Set<string>();
+  const existingIds = options.existingIds;
+  const dedupeStats = options.dedupeStats;
+  const earlyStopDuplicates =
+    options.earlyStopDuplicates !== undefined && Number.isFinite(options.earlyStopDuplicates)
+      ? Math.max(0, Math.trunc(options.earlyStopDuplicates))
+      : DEFAULT_EARLY_STOP_DUPLICATES;
   const sortNewest = gplay.sort?.NEWEST ?? 2;
   const ratingsLabel = Array.from(allowedRatings).sort((a, b) => a - b).join(',');
 
@@ -304,6 +318,8 @@ export async function scrapePlayStore(
     const maxPages = Math.min(10, Math.max(4, Math.ceil(perAppQuota / 10)));
 
     let appCollected = 0;
+    let consecutiveExisting = 0;
+    let appStoppedEarly = false;
     let nextPaginationToken: string | undefined;
 
     for (let page = 1; page <= maxPages; page += 1) {
@@ -324,6 +340,7 @@ export async function scrapePlayStore(
 
       const batch = Array.isArray(response?.data) ? response.data : [];
       let pageMatched = 0;
+      let pageSkippedExisting = 0;
 
       for (const item of batch) {
         if (appCollected >= perAppQuota || results.length >= maxItems) break;
@@ -338,6 +355,24 @@ export async function scrapePlayStore(
         if (!content) continue;
 
         seenIds.add(externalId);
+
+        if (existingIds?.has(externalId)) {
+          if (dedupeStats) {
+            dedupeStats.skippedExisting += 1;
+          }
+          consecutiveExisting += 1;
+          pageSkippedExisting += 1;
+          if (earlyStopDuplicates > 0 && consecutiveExisting >= earlyStopDuplicates) {
+            if (dedupeStats) {
+              dedupeStats.stoppedEarly = true;
+            }
+            appStoppedEarly = true;
+            break;
+          }
+          continue;
+        }
+
+        consecutiveExisting = 0;
         const url =
           item.url?.trim() ||
           `https://play.google.com/store/apps/details?id=${encodeURIComponent(app.appId)}&reviewId=${encodeURIComponent(externalId)}`;
@@ -354,9 +389,17 @@ export async function scrapePlayStore(
       }
 
       log(
-        `[playstore] ${app.appId} page ${page}: fetched ${batch.length}, matched ${pageMatched} (${results.length}/${maxItems} total)`,
+        `[playstore] ${app.appId} page ${page}: fetched ${batch.length}, matched ${pageMatched}${pageSkippedExisting > 0 ? `, skippedExisting ${pageSkippedExisting}` : ''} (${results.length}/${maxItems} total)`,
         'info'
       );
+
+      if (appStoppedEarly) {
+        log(
+          `[playstore] ${app.appId}: berhenti lebih awal setelah bertemu ${consecutiveExisting} review lama berturut-turut (batas earlyStop=${earlyStopDuplicates}).`,
+          'info'
+        );
+        break;
+      }
 
       nextPaginationToken = response?.nextPaginationToken ?? undefined;
       if (!nextPaginationToken || batch.length === 0) break;

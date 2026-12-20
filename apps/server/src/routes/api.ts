@@ -23,6 +23,7 @@ import { getBrowserLockState } from '../services/browserLock.js';
 import {
   getGlobalLogs,
   getJobLogs,
+  getJobTerminalStatus,
   jobEvents,
   startScrapeJob,
   type JobLogEntry,
@@ -67,6 +68,8 @@ const playStoreRunSchema = z.object({
   ratings: z.array(z.coerce.number().int().min(1).max(5)).min(1).max(5).optional(),
   maxItems: z.coerce.number().int().min(1).max(500).default(50),
   maxApps: z.coerce.number().int().min(1).max(10).default(3),
+  skipExisting: z.boolean().default(true),
+  earlyStopDuplicates: z.coerce.number().int().min(0).max(500).optional(),
 });
 
 const redditRunSchema = z.object({
@@ -78,6 +81,8 @@ const redditRunSchema = z.object({
   sort: z.enum(['relevance', 'hot', 'top', 'new', 'comments']).default('new'),
   timeFilter: z.enum(['hour', 'day', 'week', 'month', 'year', 'all']).default('year'),
   maxItems: z.coerce.number().int().min(1).max(500).default(50),
+  skipExisting: z.boolean().default(true),
+  earlyStopDuplicates: z.coerce.number().int().min(0).max(500).optional(),
 });
 
 const socialRunCommonFields = {
@@ -91,6 +96,8 @@ const socialRunCommonFields = {
     .default(DEFAULT_SOCIAL_MAX_ITEMS)
     .transform((v) => Math.min(SOCIAL_MAX_ITEMS_CAP, v)),
   headless: z.boolean().optional(),
+  skipExisting: z.boolean().default(true),
+  earlyStopDuplicates: z.coerce.number().int().min(0).max(500).optional(),
 };
 
 const threadsRunSchema = z.object({
@@ -390,6 +397,10 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         ratings: data.ratings,
         maxItems: data.maxItems,
         maxApps: data.maxApps,
+        skipExisting: data.skipExisting,
+        ...(data.earlyStopDuplicates !== undefined
+          ? { earlyStopDuplicates: data.earlyStopDuplicates }
+          : {}),
       };
     } else if (data.source === 'threads' || data.source === 'x') {
       const keyword = (data.keyword || data.query || data.target || '').trim();
@@ -398,6 +409,10 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         keyword,
         maxItems: data.maxItems,
         headless: data.headless,
+        skipExisting: data.skipExisting,
+        ...(data.earlyStopDuplicates !== undefined
+          ? { earlyStopDuplicates: data.earlyStopDuplicates }
+          : {}),
       };
     } else {
       jobInput = {
@@ -408,6 +423,10 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         sort: data.sort,
         timeFilter: data.timeFilter,
         maxItems: data.maxItems,
+        skipExisting: data.skipExisting,
+        ...(data.earlyStopDuplicates !== undefined
+          ? { earlyStopDuplicates: data.earlyStopDuplicates }
+          : {}),
       };
     }
 
@@ -484,13 +503,24 @@ apiRouter.get('/jobs/:id/logs', (req, res, next) => {
 
     const latestJob = db.select().from(scrapeJobs).where(eq(scrapeJobs.id, id)).get();
     if (latestJob && (latestJob.status === 'completed' || latestJob.status === 'failed')) {
+      const cachedTerminal = getJobTerminalStatus(id);
       writeSseData(res, {
         type: 'status',
         jobId: latestJob.id,
         source: latestJob.source,
         status: latestJob.status,
-        items_found: latestJob.items_found,
-        finished_at: latestJob.finished_at,
+        items_found: cachedTerminal?.items_found ?? latestJob.items_found,
+        ...(cachedTerminal?.inserted_count !== undefined
+          ? { inserted_count: cachedTerminal.inserted_count }
+          : {}),
+        ...(cachedTerminal?.duplicate_count !== undefined
+          ? { duplicate_count: cachedTerminal.duplicate_count }
+          : {}),
+        ...(cachedTerminal?.stopped_early !== undefined
+          ? { stopped_early: cachedTerminal.stopped_early }
+          : {}),
+        ...(cachedTerminal?.error !== undefined ? { error: cachedTerminal.error } : {}),
+        finished_at: cachedTerminal?.finished_at ?? latestJob.finished_at,
       });
       cleanup();
       res.end();

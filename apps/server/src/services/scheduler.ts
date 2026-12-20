@@ -39,6 +39,7 @@ export interface SchedulerConfig {
   redditSort: 'relevance' | 'hot' | 'top' | 'new' | 'comments';
   redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
   maxItems: number;
+  skipExisting: boolean;
   autoAnalyze: boolean;
   analyzeLimit: number;
   lastRunAt: string | null;
@@ -107,6 +108,7 @@ export function createDefaultSchedulerConfig(): SchedulerConfig {
     redditSort: 'new',
     redditTimeFilter: 'week',
     maxItems: 50,
+    skipExisting: true,
     autoAnalyze: true,
     analyzeLimit: DEFAULT_ANALYZE_LIMIT,
     lastRunAt: null,
@@ -133,6 +135,7 @@ const schedulerEditableSchema = z.object({
   redditSort: z.enum(['relevance', 'hot', 'top', 'new', 'comments']),
   redditTimeFilter: z.enum(['hour', 'day', 'week', 'month', 'year', 'all']),
   maxItems: z.coerce.number().int().min(1).max(500),
+  skipExisting: z.boolean(),
   autoAnalyze: z.boolean(),
   analyzeLimit: z.coerce.number().int().min(MIN_ANALYZE_LIMIT).max(MAX_ANALYZE_LIMIT),
 });
@@ -238,6 +241,12 @@ function loadConfigFromDisk(): SchedulerConfig {
       diskCandidate.analyzeLimit = clampedLimit;
     }
 
+    let migratedSkipExisting = false;
+    if (typeof diskCandidate.skipExisting !== 'boolean') {
+      diskCandidate.skipExisting = defaults.skipExisting;
+      migratedSkipExisting = true;
+    }
+
     const patchParsed = schedulerPatchSchema.safeParse(diskCandidate);
     const mergedEditable = {
       enabled: defaults.enabled,
@@ -254,6 +263,7 @@ function loadConfigFromDisk(): SchedulerConfig {
       redditSort: defaults.redditSort,
       redditTimeFilter: defaults.redditTimeFilter,
       maxItems: defaults.maxItems,
+      skipExisting: defaults.skipExisting,
       autoAnalyze: defaults.autoAnalyze,
       analyzeLimit: defaults.analyzeLimit,
       ...(patchParsed.success ? patchParsed.data : {}),
@@ -275,6 +285,7 @@ function loadConfigFromDisk(): SchedulerConfig {
       redditSort: defaults.redditSort,
       redditTimeFilter: defaults.redditTimeFilter,
       maxItems: defaults.maxItems,
+      skipExisting: defaults.skipExisting,
       autoAnalyze: defaults.autoAnalyze,
       analyzeLimit: defaults.analyzeLimit,
     };
@@ -309,8 +320,8 @@ function loadConfigFromDisk(): SchedulerConfig {
         typeof parsedJson.updatedAt === 'string' ? parsedJson.updatedAt : defaults.updatedAt,
     };
 
-    // Rewrite normalized file if startup reset a stale 'running' state or migrated legacy analyzeLimit
-    if (rawStatus === 'running' || migratedAnalyzeLimit) {
+    // Rewrite normalized file if startup reset a stale 'running' state or migrated legacy fields
+    if (rawStatus === 'running' || migratedAnalyzeLimit || migratedSkipExisting) {
       writeConfigToDisk(restored);
     }
 
@@ -392,6 +403,7 @@ function buildRunJobInputFromConfig(config: SchedulerConfig): RunJobInput {
       minRating: config.minRating,
       maxRating: config.maxRating,
       maxItems: config.maxItems,
+      skipExisting: config.skipExisting,
     };
   }
 
@@ -401,6 +413,7 @@ function buildRunJobInputFromConfig(config: SchedulerConfig): RunJobInput {
       keyword: config.target.trim(),
       maxItems: Math.min(SOCIAL_MAX_ITEMS_CAP, config.maxItems),
       headless: env.PLAYWRIGHT_HEADLESS,
+      skipExisting: config.skipExisting,
     };
   }
 
@@ -411,6 +424,7 @@ function buildRunJobInputFromConfig(config: SchedulerConfig): RunJobInput {
     sort: config.redditSort,
     timeFilter: config.redditTimeFilter,
     maxItems: config.maxItems,
+    skipExisting: config.skipExisting,
   };
 }
 
@@ -492,6 +506,7 @@ export function updateSchedulerConfig(input: unknown): SchedulerState {
     redditSort: current.redditSort,
     redditTimeFilter: current.redditTimeFilter,
     maxItems: current.maxItems,
+    skipExisting: current.skipExisting,
     autoAnalyze: current.autoAnalyze,
     analyzeLimit: current.analyzeLimit,
     ...parsedPatch.data,

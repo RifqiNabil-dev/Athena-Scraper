@@ -22,6 +22,7 @@ interface SchedulerApiResponse {
     source: string;
     target: string;
     maxItems: number;
+    skipExisting: boolean;
     autoAnalyze: boolean;
     analyzeLimit: number;
     lastRunAt: string | null;
@@ -249,9 +250,10 @@ async function run(): Promise<void> {
       'Expected safe relative runtime.configPath'
     );
 
-    // Verify legacy scheduler.json with analyzeLimit=100 is safely clamped to <= 60 without resetting other fields
+    // Verify legacy scheduler.json with analyzeLimit=100 & missing skipExisting is safely migrated without resetting other fields
+    const { skipExisting: _omittedSkip, ...legacyBase } = initialState.data;
     const legacyPayload = {
-      ...initialState.data,
+      ...legacyBase,
       cronExpression: '0 8 * * *',
       target: 'legacy-migrated-target',
       analyzeLimit: 100,
@@ -262,6 +264,11 @@ async function run(): Promise<void> {
       migratedState.data.analyzeLimit,
       60,
       `Expected legacy analyzeLimit=100 to be clamped to 60, got ${migratedState.data.analyzeLimit}`
+    );
+    assert.equal(
+      migratedState.data.skipExisting,
+      true,
+      'Expected missing skipExisting in legacy scheduler.json to migrate safely to true'
     );
     assert.equal(
       migratedState.data.target,
@@ -438,6 +445,12 @@ async function run(): Promise<void> {
 
         const panel = page.getByTestId('scheduler-panel');
         await panel.waitFor({ state: 'visible' });
+
+        assert.equal(
+          await panel.locator('#scheduler-skip-existing-toggle').isChecked(),
+          true,
+          'Expected Scheduler "Lewati Postingan Lama" toggle to be checked by default'
+        );
 
         await panel.locator('#scheduler-source').selectOption('playstore');
         await panel.locator('#scheduler-cron').fill('0 9 * * 1');

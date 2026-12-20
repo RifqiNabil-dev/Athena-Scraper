@@ -2,6 +2,13 @@ export type ScrapeSource = 'playstore' | 'reddit' | 'threads' | 'x';
 
 export type LogLevel = 'info' | 'warn' | 'error' | 'success';
 
+export const DEFAULT_EARLY_STOP_DUPLICATES = 12;
+
+export interface ScrapeDedupeStats {
+  skippedExisting: number;
+  stoppedEarly: boolean;
+}
+
 export interface NormalizedRawPost {
   external_id: string;
   url: string;

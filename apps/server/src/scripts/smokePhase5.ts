@@ -548,7 +548,7 @@ async function run(): Promise<void> {
       );
       assert.equal(isBrowserBusy(), false, 'browserLock must be released after Threads run');
 
-      // Re-run to verify SQLite deduplication
+      // Re-run #2 with default skipExisting=true: top 35 are in SQLite -> early stop on Round 0 with 0 scrolls!
       const run2Res = await fetch(`${baseUrl}/api/jobs/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -562,10 +562,64 @@ async function run(): Promise<void> {
       const run2Json = (await run2Res.json()) as { jobId: number };
       const sse2 = await waitForJobViaSse(baseUrl, run2Json.jobId, 30_000);
       assert.equal(sse2.terminalStatus.status, 'completed');
+      assert.equal(sse2.terminalStatus.items_found, 0, 'Expected 0 new posts when early stop triggers on Round 0');
       assert.equal(sse2.terminalStatus.inserted_count, 0, 'Expected 0 new rows on duplicate re-run');
-      assert.equal(sse2.terminalStatus.duplicate_count, 20, 'Expected 20 duplicates skipped');
+      assert.equal(sse2.terminalStatus.duplicate_count, 12, 'Expected 12 consecutive duplicates before early stop');
+      assert.equal(
+        sse2.logs.some((entry) => typeof entry.meta?.delayMs === 'number'),
+        false,
+        'Early stop on Round 0 must exit before scrolling'
+      );
+      assert.ok(
+        sse2.logs.some((entry) => /dihentikan lebih awal|berhenti lebih awal/i.test(entry.message ?? '')),
+        'Expected early-stop log entry on Threads Run #2'
+      );
+
+      // Re-run #3 partial-overlap quota preservation: keep only first 5 posts (THCODE001..THCODE005) in SQLite
+      sqlite
+        .prepare(
+          `DELETE FROM raw_posts WHERE source = 'threads' AND external_id NOT IN ('THCODE001','THCODE002','THCODE003','THCODE004','THCODE005')`
+        )
+        .run();
+      const run3Res = await fetch(`${baseUrl}/api/jobs/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'threads',
+          keyword: 'kasir offline',
+          maxItems: 10,
+          headless: true,
+          skipExisting: true,
+        }),
+      });
+      const run3Json = (await run3Res.json()) as { jobId: number };
+      const sse3 = await waitForJobViaSse(baseUrl, run3Json.jobId, 30_000);
+      assert.equal(sse3.terminalStatus.status, 'completed');
+      assert.equal(sse3.terminalStatus.items_found, 10, 'Expected 10 new posts filling maxItems quota');
+      assert.equal(sse3.terminalStatus.inserted_count, 10, 'Expected 10 new Threads posts (THCODE006..015) inserted');
+      assert.equal(sse3.terminalStatus.duplicate_count, 5, 'Expected 5 existing Threads posts skipped in-flight');
+
+      // Re-run #4 skipExisting=false: falls back to SQLite onConflictDoNothing()
+      const run4Res = await fetch(`${baseUrl}/api/jobs/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'threads',
+          keyword: 'kasir offline',
+          maxItems: 10,
+          headless: true,
+          skipExisting: false,
+        }),
+      });
+      const run4Json = (await run4Res.json()) as { jobId: number };
+      const sse4 = await waitForJobViaSse(baseUrl, run4Json.jobId, 30_000);
+      assert.equal(sse4.terminalStatus.status, 'completed');
+      assert.equal(sse4.terminalStatus.items_found, 10);
+      assert.equal(sse4.terminalStatus.inserted_count, 0, 'Expected 0 new rows when skipExisting=false on duplicates');
+      assert.equal(sse4.terminalStatus.duplicate_count, 10, 'Expected 10 DB duplicates skipped');
+
       console.log(
-        `[smoke:phase5] PASS: Threads network interception, hard-cap 50, random scroll delay (${delayMs}ms) & deduplication verified`
+        `[smoke:phase5] PASS: Threads network interception, hard-cap 50, random scroll delay (${delayMs}ms) & Smart Deduplication (early stop, partial-overlap quota fill, skipExisting=false) verified`
       );
     }
 
@@ -704,6 +758,13 @@ async function run(): Promise<void> {
 
         const maxAttr = await page.locator('#scrape-max-items').getAttribute('max');
         assert.equal(maxAttr, '50', `Expected max="50" on #scrape-max-items for Threads, got ${maxAttr}`);
+
+        const skipExistingToggle = page.locator('#scrape-skip-existing');
+        assert.equal(
+          await skipExistingToggle.isChecked(),
+          true,
+          'Expected "Lewati Postingan Lama" toggle to be checked by default'
+        );
 
         // Switch to X (Twitter)
         await page.getByRole('button', { name: 'X (Twitter)', exact: true }).click();

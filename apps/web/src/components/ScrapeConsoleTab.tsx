@@ -105,6 +105,7 @@ export function ScrapeConsoleTab({
   const [socialHeadless, setSocialHeadless] = useState(true);
   const [copiedSocialCmd, setCopiedSocialCmd] = useState<SocialLoginPlatform | null>(null);
   const [maxItems, setMaxItems] = useState(50);
+  const [skipExisting, setSkipExisting] = useState(true);
 
   const [scraping, setScraping] = useState(false);
   const [scrapeFeedback, setScrapeFeedback] = useState<{
@@ -221,6 +222,7 @@ export function ScrapeConsoleTab({
               lang: psLang,
               country: psCountry,
               maxItems,
+              skipExisting,
             }
           : source === 'threads' || source === 'x'
             ? {
@@ -228,6 +230,7 @@ export function ScrapeConsoleTab({
                 keyword: socialKeyword.trim(),
                 maxItems: clampedSocialMax,
                 headless: socialHeadless,
+                skipExisting,
               }
             : {
                 source: 'reddit' as const,
@@ -236,6 +239,7 @@ export function ScrapeConsoleTab({
                 sort: redditSort,
                 timeFilter: redditTime,
                 maxItems,
+                skipExisting,
               };
 
       const res = await runScrapeJob(payload);
@@ -853,6 +857,18 @@ export function ScrapeConsoleTab({
                 </div>
               </div>
             ) : null}
+
+            {/* Smart Deduplication Toggle */}
+            <div className="rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2.5">
+              <NeoToggle
+                id="scrape-skip-existing"
+                checked={skipExisting}
+                onChange={setSkipExisting}
+                label="Lewati Postingan Lama"
+                description="Hanya ambil baru & berhenti otomatis saat ketemu data lama"
+                accent="mint"
+              />
+            </div>
 
             {/* Shared Max Items + Submit */}
             <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:items-end">

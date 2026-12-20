@@ -491,7 +491,7 @@ async function run(): Promise<void> {
           assert.ok(post.posted_at, 'Expected posted_at ISO timestamp');
         }
 
-        // Run #2 deduplication check
+        // Run #2 deduplication check (default skipExisting=true skips all 6 in-flight)
         const fixtureRun2Res = await fetch(`${baseUrl}/api/jobs/run`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -501,7 +501,11 @@ async function run(): Promise<void> {
         const fixtureRun2Json = (await fixtureRun2Res.json()) as { jobId: number };
         const fixtureSse2 = await waitForJobViaSse(baseUrl, fixtureRun2Json.jobId);
         assert.equal(fixtureSse2.terminalStatus.status, 'completed', 'Reddit fixture Run #2 must complete');
-        assert.equal(fixtureSse2.terminalStatus.items_found, 6);
+        assert.equal(
+          fixtureSse2.terminalStatus.items_found,
+          0,
+          'Expected 0 new items collected when all 6 fixture posts already exist and skipExisting=true'
+        );
         assert.equal(fixtureSse2.terminalStatus.inserted_count, 0, 'Expected 0 new rows on duplicate run');
         assert.equal(fixtureSse2.terminalStatus.duplicate_count, 6, 'Expected 6 duplicates skipped on Run #2');
 
@@ -832,6 +836,201 @@ async function run(): Promise<void> {
         );
       } finally {
         await new Promise<void>((resolve) => mockPwRedditServer.close(() => resolve()));
+      }
+    }
+
+    // 7c. Smart Deduplication verification (partial-overlap quota preservation, early stop on sort=new, no early stop on sort=top, skipExisting=false fallback)
+    {
+      const { db, rawPosts } = await import('../db/index.js');
+      const { DEFAULT_EARLY_STOP_DUPLICATES } = await import('../scrapers/types.js');
+
+      const makePage = (startIdx: number, count: number, after: string | null) => ({
+        kind: 'Listing',
+        data: {
+          after,
+          children: Array.from({ length: count }, (_, idx) => {
+            const num = startIdx + idx;
+            const id = `sd_${String(num).padStart(2, '0')}`;
+            return {
+              kind: 't3',
+              data: {
+                id,
+                name: `t3_${id}`,
+                subreddit: 'indonesia',
+                title: `Smart dedupe test post #${num}`,
+                selftext: `Keluhan aplikasi kasir #${num} untuk uji smart deduplication.`,
+                permalink: `/r/indonesia/comments/${id}/smart_dedupe_${num}/`,
+                score: 100 - num,
+                created_utc: 1766200000 - num * 60,
+              },
+            };
+          }),
+        },
+      });
+
+      const sdPages: Record<string, ReturnType<typeof makePage>> = {
+        '': makePage(1, 15, 't3_sd_15'),
+        t3_sd_15: makePage(16, 10, 't3_sd_25'),
+        t3_sd_25: makePage(26, 10, null),
+      };
+
+      let sdPageRequests = 0;
+      const mockSdServer = http.createServer((req, res) => {
+        sdPageRequests += 1;
+        const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const afterParam = parsed.searchParams.get('after') ?? '';
+        const payload = sdPages[afterParam] ?? makePage(1, 0, null);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      });
+
+      await new Promise<void>((resolve) => mockSdServer.listen(0, '127.0.0.1', () => resolve()));
+      const sdAddr = mockSdServer.address() as AddressInfo;
+      process.env.REDDIT_BASE_URL = `http://127.0.0.1:${sdAddr.port}`;
+
+      try {
+        // Seed first 5 posts (t3_sd_01..t3_sd_05) into SQLite
+        db.insert(rawPosts)
+          .values(
+            Array.from({ length: 5 }, (_, idx) => {
+              const num = idx + 1;
+              const id = `sd_${String(num).padStart(2, '0')}`;
+              return {
+                source: 'reddit',
+                external_id: `t3_${id}`,
+                url: `https://www.reddit.com/r/indonesia/comments/${id}/smart_dedupe_${num}/`,
+                content: `[r/indonesia] Smart dedupe test post #${num}`,
+                rating_or_score: 100 - num,
+                posted_at: new Date((1766200000 - num * 60) * 1000).toISOString(),
+                is_analyzed: false,
+              };
+            })
+          )
+          .onConflictDoNothing()
+          .run();
+
+        // A. Partial overlap (skipExisting=true): skips top 5, fills maxItems=6 with t3_sd_06..t3_sd_11
+        sdPageRequests = 0;
+        const partialRes = await fetch(`${baseUrl}/api/jobs/run`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: 'reddit',
+            subreddits: 'indonesia',
+            keywords: 'kasir',
+            sort: 'new',
+            timeFilter: 'year',
+            maxItems: 6,
+            skipExisting: true,
+          }),
+        });
+        assert.equal(partialRes.status, 202);
+        const partialJson = (await partialRes.json()) as { jobId: number };
+        const partialSse = await waitForJobViaSse(baseUrl, partialJson.jobId);
+        assert.equal(partialSse.terminalStatus.status, 'completed');
+        assert.equal(partialSse.terminalStatus.items_found, 6, 'Expected 6 new posts filling maxItems quota');
+        assert.equal(partialSse.terminalStatus.inserted_count, 6, 'Expected 6 new posts inserted');
+        assert.equal(partialSse.terminalStatus.duplicate_count, 5, 'Expected 5 existing posts skipped in-flight');
+        assert.equal(sdPageRequests, 1, 'Expected only 1 page request for partial overlap');
+
+        // Seed t3_sd_12 so top 12 consecutive posts (t3_sd_01..t3_sd_12) are in SQLite
+        db.insert(rawPosts)
+          .values({
+            source: 'reddit',
+            external_id: 't3_sd_12',
+            url: 'https://www.reddit.com/r/indonesia/comments/sd_12/smart_dedupe_12/',
+            content: '[r/indonesia] Smart dedupe test post #12',
+            rating_or_score: 88,
+            posted_at: new Date((1766200000 - 12 * 60) * 1000).toISOString(),
+            is_analyzed: false,
+          })
+          .onConflictDoNothing()
+          .run();
+
+        // B. Early stop on sort='new' when >= DEFAULT_EARLY_STOP_DUPLICATES (12) consecutive existing posts
+        sdPageRequests = 0;
+        const earlyRes = await fetch(`${baseUrl}/api/jobs/run`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: 'reddit',
+            subreddits: 'indonesia',
+            keywords: 'kasir',
+            sort: 'new',
+            timeFilter: 'year',
+            maxItems: 10,
+            skipExisting: true,
+          }),
+        });
+        assert.equal(earlyRes.status, 202);
+        const earlyJson = (await earlyRes.json()) as { jobId: number };
+        const earlySse = await waitForJobViaSse(baseUrl, earlyJson.jobId);
+        assert.equal(earlySse.terminalStatus.status, 'completed');
+        assert.equal(earlySse.terminalStatus.items_found, 0, 'Expected 0 new posts after early stop on page 1');
+        assert.equal(earlySse.terminalStatus.inserted_count, 0);
+        assert.equal(
+          earlySse.terminalStatus.duplicate_count,
+          DEFAULT_EARLY_STOP_DUPLICATES,
+          `Expected ${DEFAULT_EARLY_STOP_DUPLICATES} duplicates counted before early stop`
+        );
+        assert.equal(sdPageRequests, 1, 'Early stop must halt on page 1 without fetching page 2 or 3');
+        assert.ok(
+          earlySse.logs.some((l) => /berhenti lebih awal/i.test(l.message ?? '')),
+          'Expected SSE log to mention early stop'
+        );
+
+        // C. Non-chronological sort='top' must skip existing IDs WITHOUT early stop and paginate to page 2
+        sdPageRequests = 0;
+        const topRes = await fetch(`${baseUrl}/api/jobs/run`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: 'reddit',
+            subreddits: 'indonesia',
+            keywords: 'kasir',
+            sort: 'top',
+            timeFilter: 'year',
+            maxItems: 5,
+            skipExisting: true,
+          }),
+        });
+        assert.equal(topRes.status, 202);
+        const topJson = (await topRes.json()) as { jobId: number };
+        const topSse = await waitForJobViaSse(baseUrl, topJson.jobId);
+        assert.equal(topSse.terminalStatus.status, 'completed');
+        assert.equal(topSse.terminalStatus.items_found, 5, 'Expected 5 new posts collected on sort=top without early stop');
+        assert.equal(topSse.terminalStatus.inserted_count, 5);
+        assert.equal(topSse.terminalStatus.duplicate_count, 12, 'Expected 12 existing posts skipped on sort=top');
+        assert.equal(sdPageRequests, 2, 'Expected pagination to page 2 on sort=top to collect t3_sd_16..17');
+
+        // D. skipExisting=false fallback still deduplicates via SQLite onConflictDoNothing()
+        const legacyRes = await fetch(`${baseUrl}/api/jobs/run`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: 'reddit',
+            subreddits: 'indonesia',
+            keywords: 'kasir',
+            sort: 'new',
+            timeFilter: 'year',
+            maxItems: 5,
+            skipExisting: false,
+          }),
+        });
+        assert.equal(legacyRes.status, 202);
+        const legacyJson = (await legacyRes.json()) as { jobId: number };
+        const legacySse = await waitForJobViaSse(baseUrl, legacyJson.jobId);
+        assert.equal(legacySse.terminalStatus.status, 'completed');
+        assert.equal(legacySse.terminalStatus.items_found, 5);
+        assert.equal(legacySse.terminalStatus.inserted_count, 0);
+        assert.equal(legacySse.terminalStatus.duplicate_count, 5);
+
+        console.log(
+          '[smoke:phase2] PASS: Smart Deduplication verified (partial-overlap quota fill, sort=new early stop on page 1, sort=top no early stop, skipExisting=false DB dedupe)'
+        );
+      } finally {
+        delete process.env.REDDIT_BASE_URL;
+        await new Promise<void>((resolve) => mockSdServer.close(() => resolve()));
       }
     }
 
