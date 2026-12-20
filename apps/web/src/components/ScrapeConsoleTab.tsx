@@ -106,6 +106,7 @@ export function ScrapeConsoleTab({
   const [copiedSocialCmd, setCopiedSocialCmd] = useState<SocialLoginPlatform | null>(null);
   const [maxItems, setMaxItems] = useState(50);
   const [skipExisting, setSkipExisting] = useState(true);
+  const [earlyStopOnDuplicates, setEarlyStopOnDuplicates] = useState(false);
 
   const [scraping, setScraping] = useState(false);
   const [scrapeFeedback, setScrapeFeedback] = useState<{
@@ -211,6 +212,7 @@ export function ScrapeConsoleTab({
     setScraping(true);
     try {
       const clampedSocialMax = Math.max(1, Math.min(socialCap, Math.trunc(maxItems) || 30));
+      const effectiveEarlyStop = skipExisting ? earlyStopOnDuplicates : false;
       const payload =
         source === 'playstore'
           ? {
@@ -223,6 +225,7 @@ export function ScrapeConsoleTab({
               country: psCountry,
               maxItems,
               skipExisting,
+              earlyStopOnDuplicates: effectiveEarlyStop,
             }
           : source === 'threads' || source === 'x'
             ? {
@@ -231,6 +234,7 @@ export function ScrapeConsoleTab({
                 maxItems: clampedSocialMax,
                 headless: socialHeadless,
                 skipExisting,
+                earlyStopOnDuplicates: effectiveEarlyStop,
               }
             : {
                 source: 'reddit' as const,
@@ -240,6 +244,7 @@ export function ScrapeConsoleTab({
                 timeFilter: redditTime,
                 maxItems,
                 skipExisting,
+                earlyStopOnDuplicates: effectiveEarlyStop,
               };
 
       const res = await runScrapeJob(payload);
@@ -858,16 +863,27 @@ export function ScrapeConsoleTab({
               </div>
             ) : null}
 
-            {/* Smart Deduplication Toggle */}
-            <div className="rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2.5">
+            {/* Smart Deduplication Toggles */}
+            <div className="space-y-2.5 rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2.5">
               <NeoToggle
                 id="scrape-skip-existing"
                 checked={skipExisting}
                 onChange={setSkipExisting}
                 label="Lewati Postingan Lama"
-                description="Hanya ambil baru & berhenti otomatis saat ketemu data lama"
+                description="Skip data yang sudah ada di DB dan lanjut cari postingan berikutnya"
                 accent="mint"
               />
+              <div className="border-t border-[#262630] pt-2.5">
+                <NeoToggle
+                  id="scrape-early-stop-duplicates"
+                  checked={skipExisting ? earlyStopOnDuplicates : false}
+                  onChange={setEarlyStopOnDuplicates}
+                  disabled={!skipExisting}
+                  label="Berhenti Cepat Saat Duplikat"
+                  description="Hentikan scroll jika ketemu 12 data lama berturut-turut"
+                  accent="yellow"
+                />
+              </div>
             </div>
 
             {/* Shared Max Items + Submit */}

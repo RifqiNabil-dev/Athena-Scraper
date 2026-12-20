@@ -1309,9 +1309,13 @@ export async function scrapeSocial(
     minScrollDelayMs,
     Math.trunc(options.maxScrollDelayMs ?? SOCIAL_MAX_SCROLL_DELAY_MS)
   );
+  const defaultMaxScrollRounds =
+    earlyStopDuplicates === 0
+      ? Math.min(20, Math.max(12, Math.ceil(maxItems / 3) + 6))
+      : Math.max(6, Math.ceil(maxItems / 4));
   const maxScrollRounds = Math.max(
     1,
-    Math.min(20, Math.trunc(options.maxScrollRounds ?? Math.max(6, Math.ceil(maxItems / 4))))
+    Math.min(20, Math.trunc(options.maxScrollRounds ?? defaultMaxScrollRounds))
   );
 
   if (requestedMax !== undefined && requestedMax > SOCIAL_MAX_ITEMS_CAP) {
@@ -1516,12 +1520,48 @@ export async function scrapeSocial(
 
           const roundAdded = netAdded + domAdded;
           const roundSkipped = netSkipped + domSkipped;
-          if (roundAdded > 0 || roundSkipped > 0) {
+          if (roundAdded > 0) {
             stagnantRounds = 0;
             log(
               `[${platform}] Round ${round}: +${roundAdded} post (network=${netAdded}, dom=${domAdded}${roundSkipped > 0 ? `, skippedExisting=${roundSkipped}` : ''}, total=${collected.size}/${maxItems})`,
               'info'
             );
+            if (sampleJsonPaths.length > 0) {
+              log(
+                `[x] Diagnostik Network Round 0 (network=0 dari ${matchedJsonResponsesCount} response JSON): sample path=[${sampleJsonPaths.join(', ')}]`,
+                'info',
+                {
+                  jsonResponses: matchedJsonResponsesCount,
+                  sampleJsonPaths,
+                }
+              );
+            }
+          } else if (roundSkipped > 0) {
+            stagnantRounds = 0;
+            const totalSkipped = dedupeStats?.skippedExisting ?? seenExistingIds.size;
+            if (!stoppedEarly && round < maxScrollRounds) {
+              log(
+                `[${platform}] Round ${round}: melewati ${roundSkipped} post lama (total skipped=${totalSkipped}), lanjut scroll cari postingan berikutnya...`,
+                'info',
+                {
+                  roundSkipped,
+                  totalSkipped,
+                  collected: collected.size,
+                  maxItems,
+                }
+              );
+            } else {
+              log(
+                `[${platform}] Round ${round}: melewati ${roundSkipped} post lama (total skipped=${totalSkipped}).`,
+                'info',
+                {
+                  roundSkipped,
+                  totalSkipped,
+                  collected: collected.size,
+                  maxItems,
+                }
+              );
+            }
             if (sampleJsonPaths.length > 0) {
               log(
                 `[x] Diagnostik Network Round 0 (network=0 dari ${matchedJsonResponsesCount} response JSON): sample path=[${sampleJsonPaths.join(', ')}]`,

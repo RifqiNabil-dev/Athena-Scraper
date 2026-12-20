@@ -69,6 +69,7 @@ const playStoreRunSchema = z.object({
   maxItems: z.coerce.number().int().min(1).max(500).default(50),
   maxApps: z.coerce.number().int().min(1).max(10).default(3),
   skipExisting: z.boolean().default(true),
+  earlyStopOnDuplicates: z.boolean().default(false),
   earlyStopDuplicates: z.coerce.number().int().min(0).max(500).optional(),
 });
 
@@ -82,6 +83,7 @@ const redditRunSchema = z.object({
   timeFilter: z.enum(['hour', 'day', 'week', 'month', 'year', 'all']).default('year'),
   maxItems: z.coerce.number().int().min(1).max(500).default(50),
   skipExisting: z.boolean().default(true),
+  earlyStopOnDuplicates: z.boolean().default(false),
   earlyStopDuplicates: z.coerce.number().int().min(0).max(500).optional(),
 });
 
@@ -97,6 +99,7 @@ const socialRunCommonFields = {
     .transform((v) => Math.min(SOCIAL_MAX_ITEMS_CAP, v)),
   headless: z.boolean().optional(),
   skipExisting: z.boolean().default(true),
+  earlyStopOnDuplicates: z.boolean().default(false),
   earlyStopDuplicates: z.coerce.number().int().min(0).max(500).optional(),
 };
 
@@ -398,6 +401,7 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         maxItems: data.maxItems,
         maxApps: data.maxApps,
         skipExisting: data.skipExisting,
+        earlyStopOnDuplicates: data.earlyStopOnDuplicates,
         ...(data.earlyStopDuplicates !== undefined
           ? { earlyStopDuplicates: data.earlyStopDuplicates }
           : {}),
@@ -410,6 +414,7 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         maxItems: data.maxItems,
         headless: data.headless,
         skipExisting: data.skipExisting,
+        earlyStopOnDuplicates: data.earlyStopOnDuplicates,
         ...(data.earlyStopDuplicates !== undefined
           ? { earlyStopDuplicates: data.earlyStopDuplicates }
           : {}),
@@ -424,6 +429,7 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         timeFilter: data.timeFilter,
         maxItems: data.maxItems,
         skipExisting: data.skipExisting,
+        earlyStopOnDuplicates: data.earlyStopOnDuplicates,
         ...(data.earlyStopDuplicates !== undefined
           ? { earlyStopDuplicates: data.earlyStopDuplicates }
           : {}),

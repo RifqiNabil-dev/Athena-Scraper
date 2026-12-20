@@ -20,6 +20,7 @@ interface SseEventPayload {
   items_found?: number;
   inserted_count?: number;
   duplicate_count?: number;
+  stopped_early?: boolean;
   error?: string;
   meta?: Record<string, unknown>;
 }
@@ -240,6 +241,53 @@ async function run(): Promise<void> {
 
     // X search page (DOM Fallback WITHOUT data-testid="tweet", role="article", or data-testid="tweetText")
     if (reqUrl.startsWith('/x/search')) {
+      if (reqUrl.includes('gali_next_x')) {
+        const wave0Html = Array.from({ length: 8 }, (_, idx) => {
+          const n = idx + 1;
+          return `<article>
+            <div>
+              <a href="/x_dig_${n}"><span lang="id">@x_dig_${n}</span></a>
+              <a href="/x_dig_${n}/status/1900000000000000${String(n).padStart(2, '0')}"><time datetime="2026-12-18T01:00:00.000Z">1d</time></a>
+            </div>
+            <div lang="id">Keluhan X Lama #${n}: Sudah pernah disimpan di SQLite sebelumnya.</div>
+          </article>`;
+        }).join('\n');
+
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html>
+<html>
+  <body style="min-height: 6000px" data-social-authenticated="true">
+    <nav><button data-testid="SideNav_AccountSwitcher_Button">Account</button></nav>
+    <main data-testid="primaryColumn" id="x-dig-feed">${wave0Html}</main>
+    <script>
+      let wave = 0;
+      const feed = document.getElementById('x-dig-feed');
+      window.addEventListener('scroll', () => {
+        if (window.scrollY < 200) return;
+        if (wave === 0) {
+          wave = 1;
+          for (let n = 9; n <= 15; n += 1) {
+            const art = document.createElement('article');
+            const id = '1900000000000000' + String(n).padStart(2, '0');
+            art.innerHTML = '<div><a href="/x_dig_' + n + '"><span lang="id">@x_dig_' + n + '</span></a><a href="/x_dig_' + n + '/status/' + id + '"><time datetime="2026-12-18T02:00:00.000Z">1d</time></a></div><div lang="id">Keluhan X Lama #' + n + ': Masih duplikat di ronde scroll 1.</div>';
+            feed.appendChild(art);
+          }
+        } else if (wave === 1 && window.scrollY > 1200) {
+          wave = 2;
+          for (let n = 16; n <= 19; n += 1) {
+            const art = document.createElement('article');
+            const id = '1900000000000000' + String(n).padStart(2, '0');
+            art.innerHTML = '<div><a href="/x_dig_' + n + '"><span lang="id">@x_dig_' + n + '</span></a><a href="/x_dig_' + n + '/status/' + id + '"><time datetime="2026-12-19T03:00:00.000Z">1h</time></a></div><div lang="id">Keluhan X Baru #' + n + ': Ditemukan setelah melewati 15 post lama!</div>';
+            feed.appendChild(art);
+          }
+        }
+      });
+    </script>
+  </body>
+</html>`);
+        return;
+      }
+
       const tweetsHtml = [
         // #1: Tier 2 (div[lang]) with author handle in span[lang] inside profile link
         `<article>
@@ -548,7 +596,7 @@ async function run(): Promise<void> {
       );
       assert.equal(isBrowserBusy(), false, 'browserLock must be released after Threads run');
 
-      // Re-run #2 with default skipExisting=true: top 35 are in SQLite -> early stop on Round 0 with 0 scrolls!
+      // Re-run #2 with skipExisting=true & earlyStopOnDuplicates=true: top 35 are in SQLite -> early stop on Round 0 with 0 scrolls!
       const run2Res = await fetch(`${baseUrl}/api/jobs/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -557,6 +605,8 @@ async function run(): Promise<void> {
           keyword: 'kasir offline',
           maxItems: 20,
           headless: true,
+          skipExisting: true,
+          earlyStopOnDuplicates: true,
         }),
       });
       const run2Json = (await run2Res.json()) as { jobId: number };
@@ -565,6 +615,7 @@ async function run(): Promise<void> {
       assert.equal(sse2.terminalStatus.items_found, 0, 'Expected 0 new posts when early stop triggers on Round 0');
       assert.equal(sse2.terminalStatus.inserted_count, 0, 'Expected 0 new rows on duplicate re-run');
       assert.equal(sse2.terminalStatus.duplicate_count, 12, 'Expected 12 consecutive duplicates before early stop');
+      assert.equal(sse2.terminalStatus.stopped_early, true, 'Expected stopped_early=true when earlyStopOnDuplicates=true');
       assert.equal(
         sse2.logs.some((entry) => typeof entry.meta?.delayMs === 'number'),
         false,
@@ -575,10 +626,11 @@ async function run(): Promise<void> {
         'Expected early-stop log entry on Threads Run #2'
       );
 
-      // Re-run #3 partial-overlap quota preservation: keep only first 5 posts (THCODE001..THCODE005) in SQLite
+      // Re-run #3 default manual mode (skipExisting=true, earlyStopOnDuplicates=false):
+      // Keep THCODE001..THCODE038 (38 items, > 15!) in SQLite -> must skip all 35 on Round 0, scroll to Page 2, skip 3 more (38 total), and collect 10 new posts (THCODE039..048)
       sqlite
         .prepare(
-          `DELETE FROM raw_posts WHERE source = 'threads' AND external_id NOT IN ('THCODE001','THCODE002','THCODE003','THCODE004','THCODE005')`
+          `DELETE FROM raw_posts WHERE source = 'threads' AND external_id > 'THCODE038'`
         )
         .run();
       const run3Res = await fetch(`${baseUrl}/api/jobs/run`, {
@@ -590,14 +642,20 @@ async function run(): Promise<void> {
           maxItems: 10,
           headless: true,
           skipExisting: true,
+          earlyStopOnDuplicates: false,
         }),
       });
       const run3Json = (await run3Res.json()) as { jobId: number };
       const sse3 = await waitForJobViaSse(baseUrl, run3Json.jobId, 30_000);
       assert.equal(sse3.terminalStatus.status, 'completed');
-      assert.equal(sse3.terminalStatus.items_found, 10, 'Expected 10 new posts filling maxItems quota');
-      assert.equal(sse3.terminalStatus.inserted_count, 10, 'Expected 10 new Threads posts (THCODE006..015) inserted');
-      assert.equal(sse3.terminalStatus.duplicate_count, 5, 'Expected 5 existing Threads posts skipped in-flight');
+      assert.equal(sse3.terminalStatus.items_found, 10, 'Expected 10 new posts filling maxItems quota past 38 duplicates');
+      assert.equal(sse3.terminalStatus.inserted_count, 10, 'Expected 10 new Threads posts (THCODE039..048) inserted');
+      assert.equal(sse3.terminalStatus.duplicate_count, 38, 'Expected 38 existing Threads posts skipped in-flight');
+      assert.equal(sse3.terminalStatus.stopped_early, false, 'Expected stopped_early=false when earlyStopOnDuplicates=false');
+      assert.ok(
+        sse3.logs.some((entry) => /melewati 35 post lama.*lanjut scroll/i.test(entry.message ?? '')),
+        'Expected informative log showing Threads skipped 35 old posts on Round 0 and continued scrolling'
+      );
 
       // Re-run #4 skipExisting=false: falls back to SQLite onConflictDoNothing()
       const run4Res = await fetch(`${baseUrl}/api/jobs/run`, {
@@ -619,7 +677,7 @@ async function run(): Promise<void> {
       assert.equal(sse4.terminalStatus.duplicate_count, 10, 'Expected 10 DB duplicates skipped');
 
       console.log(
-        `[smoke:phase5] PASS: Threads network interception, hard-cap 50, random scroll delay (${delayMs}ms) & Smart Deduplication (early stop, partial-overlap quota fill, skipExisting=false) verified`
+        `[smoke:phase5] PASS: Threads network interception, hard-cap 50, random scroll delay (${delayMs}ms) & Smart Deduplication (earlyStopOnDuplicates=true, manual dig past 38 duplicates, skipExisting=false) verified`
       );
     }
 
@@ -691,6 +749,58 @@ async function run(): Promise<void> {
       }
       console.log(
         `[smoke:phase5] PASS: login:social --platform=x & attribute-less X DOM fallback (Tiers 2/3/4, 0 data-testid, ${xElapsedMs}ms) + JSON pathname diagnostic verified`
+      );
+
+      // 6a. X multi-scroll past 15 duplicates when skipExisting=true & earlyStopOnDuplicates=false (default)
+      db.insert(rawPosts)
+        .values(
+          Array.from({ length: 15 }, (_, idx) => {
+            const n = idx + 1;
+            const id = `1900000000000000${String(n).padStart(2, '0')}`;
+            return {
+              source: 'x',
+              external_id: id,
+              url: `https://x.com/x_dig_${n}/status/${id}`,
+              content: `Keluhan X Lama #${n}: Sudah pernah disimpan di SQLite sebelumnya.`,
+              rating_or_score: 5,
+              posted_at: '2026-12-18T01:00:00.000Z',
+              is_analyzed: false,
+            };
+          })
+        )
+        .onConflictDoNothing()
+        .run();
+
+      const runXDigRes = await fetch(`${baseUrl}/api/jobs/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'x',
+          keyword: 'gali_next_x',
+          maxItems: 4,
+          headless: true,
+          skipExisting: true,
+        }),
+      });
+      assert.equal(runXDigRes.status, 202);
+      const runXDigJson = (await runXDigRes.json()) as { jobId: number };
+      const sseXDig = await waitForJobViaSse(baseUrl, runXDigJson.jobId, 45_000);
+      assert.equal(sseXDig.terminalStatus.status, 'completed', `X dig job failed: ${sseXDig.terminalStatus.error}`);
+      assert.equal(sseXDig.terminalStatus.items_found, 4, 'Expected 4 new X tweets collected after scrolling past 15 duplicates');
+      assert.equal(sseXDig.terminalStatus.inserted_count, 4, 'Expected 4 new X tweets inserted');
+      assert.equal(sseXDig.terminalStatus.duplicate_count, 15, 'Expected all 15 old X tweets skipped');
+      assert.equal(sseXDig.terminalStatus.stopped_early, false);
+      assert.ok(
+        sseXDig.logs.some((entry) => /melewati 7 post lama \(total skipped=15\), lanjut scroll/i.test(entry.message ?? '')),
+        'Expected informative X Round 1 log showing 7 old posts skipped (total skipped=15) and continuing scroll'
+      );
+
+      // Clean up the 19 extra X dig rows so Raw Posts UI check below still sees the 5 original X rows
+      sqlite
+        .prepare(`DELETE FROM raw_posts WHERE source = 'x' AND external_id LIKE '1900000000000000%'`)
+        .run();
+      console.log(
+        '[smoke:phase5] PASS: X multi-scroll past 15 duplicates (stagnantRounds reset + informative skip log + 4 new posts) verified'
       );
     }
 
@@ -764,6 +874,33 @@ async function run(): Promise<void> {
           await skipExistingToggle.isChecked(),
           true,
           'Expected "Lewati Postingan Lama" toggle to be checked by default'
+        );
+        await page
+          .getByText('Skip data yang sudah ada di DB dan lanjut cari postingan berikutnya')
+          .waitFor({ state: 'visible' });
+
+        const earlyStopToggle = page.locator('#scrape-early-stop-duplicates');
+        assert.equal(
+          await earlyStopToggle.isChecked(),
+          false,
+          'Expected "Berhenti Cepat Saat Duplikat" toggle to be unchecked (OFF) by default in manual form'
+        );
+        assert.equal(
+          await earlyStopToggle.isDisabled(),
+          false,
+          'Expected "Berhenti Cepat Saat Duplikat" toggle to be enabled when "Lewati Postingan Lama" is ON'
+        );
+        await page.locator('label[for="scrape-skip-existing"]').click();
+        assert.equal(
+          await earlyStopToggle.isDisabled(),
+          true,
+          'Expected "Berhenti Cepat Saat Duplikat" toggle to be disabled when "Lewati Postingan Lama" is OFF'
+        );
+        await page.locator('label[for="scrape-skip-existing"]').click();
+        assert.equal(
+          await earlyStopToggle.isDisabled(),
+          false,
+          'Expected "Berhenti Cepat Saat Duplikat" toggle to be re-enabled when "Lewati Postingan Lama" is ON'
         );
 
         // Switch to X (Twitter)

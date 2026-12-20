@@ -40,6 +40,7 @@ export interface SchedulerConfig {
   redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
   maxItems: number;
   skipExisting: boolean;
+  earlyStopOnDuplicates: boolean;
   autoAnalyze: boolean;
   analyzeLimit: number;
   lastRunAt: string | null;
@@ -109,6 +110,7 @@ export function createDefaultSchedulerConfig(): SchedulerConfig {
     redditTimeFilter: 'week',
     maxItems: 50,
     skipExisting: true,
+    earlyStopOnDuplicates: true,
     autoAnalyze: true,
     analyzeLimit: DEFAULT_ANALYZE_LIMIT,
     lastRunAt: null,
@@ -136,6 +138,7 @@ const schedulerEditableSchema = z.object({
   redditTimeFilter: z.enum(['hour', 'day', 'week', 'month', 'year', 'all']),
   maxItems: z.coerce.number().int().min(1).max(500),
   skipExisting: z.boolean(),
+  earlyStopOnDuplicates: z.boolean(),
   autoAnalyze: z.boolean(),
   analyzeLimit: z.coerce.number().int().min(MIN_ANALYZE_LIMIT).max(MAX_ANALYZE_LIMIT),
 });
@@ -247,6 +250,12 @@ function loadConfigFromDisk(): SchedulerConfig {
       migratedSkipExisting = true;
     }
 
+    let migratedEarlyStopOnDuplicates = false;
+    if (typeof diskCandidate.earlyStopOnDuplicates !== 'boolean') {
+      diskCandidate.earlyStopOnDuplicates = defaults.earlyStopOnDuplicates;
+      migratedEarlyStopOnDuplicates = true;
+    }
+
     const patchParsed = schedulerPatchSchema.safeParse(diskCandidate);
     const mergedEditable = {
       enabled: defaults.enabled,
@@ -264,6 +273,7 @@ function loadConfigFromDisk(): SchedulerConfig {
       redditTimeFilter: defaults.redditTimeFilter,
       maxItems: defaults.maxItems,
       skipExisting: defaults.skipExisting,
+      earlyStopOnDuplicates: defaults.earlyStopOnDuplicates,
       autoAnalyze: defaults.autoAnalyze,
       analyzeLimit: defaults.analyzeLimit,
       ...(patchParsed.success ? patchParsed.data : {}),
@@ -286,6 +296,7 @@ function loadConfigFromDisk(): SchedulerConfig {
       redditTimeFilter: defaults.redditTimeFilter,
       maxItems: defaults.maxItems,
       skipExisting: defaults.skipExisting,
+      earlyStopOnDuplicates: defaults.earlyStopOnDuplicates,
       autoAnalyze: defaults.autoAnalyze,
       analyzeLimit: defaults.analyzeLimit,
     };
@@ -321,7 +332,12 @@ function loadConfigFromDisk(): SchedulerConfig {
     };
 
     // Rewrite normalized file if startup reset a stale 'running' state or migrated legacy fields
-    if (rawStatus === 'running' || migratedAnalyzeLimit || migratedSkipExisting) {
+    if (
+      rawStatus === 'running' ||
+      migratedAnalyzeLimit ||
+      migratedSkipExisting ||
+      migratedEarlyStopOnDuplicates
+    ) {
       writeConfigToDisk(restored);
     }
 
@@ -404,6 +420,7 @@ function buildRunJobInputFromConfig(config: SchedulerConfig): RunJobInput {
       maxRating: config.maxRating,
       maxItems: config.maxItems,
       skipExisting: config.skipExisting,
+      earlyStopOnDuplicates: config.earlyStopOnDuplicates,
     };
   }
 
@@ -414,6 +431,7 @@ function buildRunJobInputFromConfig(config: SchedulerConfig): RunJobInput {
       maxItems: Math.min(SOCIAL_MAX_ITEMS_CAP, config.maxItems),
       headless: env.PLAYWRIGHT_HEADLESS,
       skipExisting: config.skipExisting,
+      earlyStopOnDuplicates: config.earlyStopOnDuplicates,
     };
   }
 
@@ -425,6 +443,7 @@ function buildRunJobInputFromConfig(config: SchedulerConfig): RunJobInput {
     timeFilter: config.redditTimeFilter,
     maxItems: config.maxItems,
     skipExisting: config.skipExisting,
+    earlyStopOnDuplicates: config.earlyStopOnDuplicates,
   };
 }
 
@@ -507,6 +526,7 @@ export function updateSchedulerConfig(input: unknown): SchedulerState {
     redditTimeFilter: current.redditTimeFilter,
     maxItems: current.maxItems,
     skipExisting: current.skipExisting,
+    earlyStopOnDuplicates: current.earlyStopOnDuplicates,
     autoAnalyze: current.autoAnalyze,
     analyzeLimit: current.analyzeLimit,
     ...parsedPatch.data,

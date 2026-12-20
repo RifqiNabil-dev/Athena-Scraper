@@ -17,6 +17,7 @@ interface SseEventPayload {
   items_found?: number;
   inserted_count?: number;
   duplicate_count?: number;
+  stopped_early?: boolean;
   error?: string;
 }
 
@@ -933,21 +934,27 @@ async function run(): Promise<void> {
         assert.equal(partialSse.terminalStatus.duplicate_count, 5, 'Expected 5 existing posts skipped in-flight');
         assert.equal(sdPageRequests, 1, 'Expected only 1 page request for partial overlap');
 
-        // Seed t3_sd_12 so top 12 consecutive posts (t3_sd_01..t3_sd_12) are in SQLite
+        // Seed t3_sd_12..t3_sd_15 so all 15 top posts on Page 1 (t3_sd_01..t3_sd_15) are in SQLite
         db.insert(rawPosts)
-          .values({
-            source: 'reddit',
-            external_id: 't3_sd_12',
-            url: 'https://www.reddit.com/r/indonesia/comments/sd_12/smart_dedupe_12/',
-            content: '[r/indonesia] Smart dedupe test post #12',
-            rating_or_score: 88,
-            posted_at: new Date((1766200000 - 12 * 60) * 1000).toISOString(),
-            is_analyzed: false,
-          })
+          .values(
+            Array.from({ length: 4 }, (_, idx) => {
+              const num = 12 + idx;
+              const id = `sd_${String(num).padStart(2, '0')}`;
+              return {
+                source: 'reddit',
+                external_id: `t3_${id}`,
+                url: `https://www.reddit.com/r/indonesia/comments/${id}/smart_dedupe_${num}/`,
+                content: `[r/indonesia] Smart dedupe test post #${num}`,
+                rating_or_score: 100 - num,
+                posted_at: new Date((1766200000 - num * 60) * 1000).toISOString(),
+                is_analyzed: false,
+              };
+            })
+          )
           .onConflictDoNothing()
           .run();
 
-        // B. Early stop on sort='new' when >= DEFAULT_EARLY_STOP_DUPLICATES (12) consecutive existing posts
+        // B. Early stop ON (skipExisting=true, earlyStopOnDuplicates=true) on sort='new'
         sdPageRequests = 0;
         const earlyRes = await fetch(`${baseUrl}/api/jobs/run`, {
           method: 'POST',
@@ -958,8 +965,9 @@ async function run(): Promise<void> {
             keywords: 'kasir',
             sort: 'new',
             timeFilter: 'year',
-            maxItems: 10,
+            maxItems: 5,
             skipExisting: true,
+            earlyStopOnDuplicates: true,
           }),
         });
         assert.equal(earlyRes.status, 202);
@@ -973,13 +981,40 @@ async function run(): Promise<void> {
           DEFAULT_EARLY_STOP_DUPLICATES,
           `Expected ${DEFAULT_EARLY_STOP_DUPLICATES} duplicates counted before early stop`
         );
+        assert.equal(earlySse.terminalStatus.stopped_early, true, 'Expected stopped_early=true when earlyStopOnDuplicates=true');
         assert.equal(sdPageRequests, 1, 'Early stop must halt on page 1 without fetching page 2 or 3');
         assert.ok(
           earlySse.logs.some((l) => /berhenti lebih awal/i.test(l.message ?? '')),
           'Expected SSE log to mention early stop'
         );
 
-        // C. Non-chronological sort='top' must skip existing IDs WITHOUT early stop and paginate to page 2
+        // C. Default manual mode (skipExisting=true, earlyStopOnDuplicates=false / omitted) on sort='new':
+        // Must skip all 15 duplicates on Page 1 and paginate to Page 2 to collect next 5 posts (t3_sd_16..20)
+        sdPageRequests = 0;
+        const nextPageRes = await fetch(`${baseUrl}/api/jobs/run`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: 'reddit',
+            subreddits: 'indonesia',
+            keywords: 'kasir',
+            sort: 'new',
+            timeFilter: 'year',
+            maxItems: 5,
+            skipExisting: true,
+          }),
+        });
+        assert.equal(nextPageRes.status, 202);
+        const nextPageJson = (await nextPageRes.json()) as { jobId: number };
+        const nextPageSse = await waitForJobViaSse(baseUrl, nextPageJson.jobId);
+        assert.equal(nextPageSse.terminalStatus.status, 'completed');
+        assert.equal(nextPageSse.terminalStatus.items_found, 5, 'Expected 5 new posts from Page 2 when earlyStopOnDuplicates=false');
+        assert.equal(nextPageSse.terminalStatus.inserted_count, 5, 'Expected 5 new posts inserted (t3_sd_16..20)');
+        assert.equal(nextPageSse.terminalStatus.duplicate_count, 15, 'Expected all 15 Page 1 duplicates skipped');
+        assert.equal(nextPageSse.terminalStatus.stopped_early, false, 'Expected stopped_early=false in manual dig mode');
+        assert.equal(sdPageRequests, 2, 'Expected pagination to Page 2 past 15 duplicates');
+
+        // D. Non-chronological sort='top' (even with earlyStopOnDuplicates=true) skips all 20 existing IDs without early stop and collects t3_sd_21..25
         sdPageRequests = 0;
         const topRes = await fetch(`${baseUrl}/api/jobs/run`, {
           method: 'POST',
@@ -992,6 +1027,7 @@ async function run(): Promise<void> {
             timeFilter: 'year',
             maxItems: 5,
             skipExisting: true,
+            earlyStopOnDuplicates: true,
           }),
         });
         assert.equal(topRes.status, 202);
@@ -1000,10 +1036,10 @@ async function run(): Promise<void> {
         assert.equal(topSse.terminalStatus.status, 'completed');
         assert.equal(topSse.terminalStatus.items_found, 5, 'Expected 5 new posts collected on sort=top without early stop');
         assert.equal(topSse.terminalStatus.inserted_count, 5);
-        assert.equal(topSse.terminalStatus.duplicate_count, 12, 'Expected 12 existing posts skipped on sort=top');
-        assert.equal(sdPageRequests, 2, 'Expected pagination to page 2 on sort=top to collect t3_sd_16..17');
+        assert.equal(topSse.terminalStatus.duplicate_count, 20, 'Expected 20 existing posts skipped on sort=top');
+        assert.equal(sdPageRequests, 2, 'Expected pagination to page 2 on sort=top to collect t3_sd_21..25');
 
-        // D. skipExisting=false fallback still deduplicates via SQLite onConflictDoNothing()
+        // E. skipExisting=false fallback still deduplicates via SQLite onConflictDoNothing()
         const legacyRes = await fetch(`${baseUrl}/api/jobs/run`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1025,8 +1061,245 @@ async function run(): Promise<void> {
         assert.equal(legacySse.terminalStatus.inserted_count, 0);
         assert.equal(legacySse.terminalStatus.duplicate_count, 5);
 
+        // F. Play Store deterministic multi-page pagination past 15 duplicates (earlyStopDuplicates=0 vs 12)
+        {
+          const { scrapePlayStore } = await import('../scrapers/playstore.js');
+          let psMockCalls = 0;
+          const mockGplay = {
+            sort: { NEWEST: 2 },
+            app: async () => ({ appId: 'com.mock.kasir', title: 'Mock Kasir' }),
+            search: async () => [{ appId: 'com.mock.kasir', title: 'Mock Kasir' }],
+            reviews: async (opts: { nextPaginationToken?: string }) => {
+              psMockCalls += 1;
+              if (!opts.nextPaginationToken) {
+                return {
+                  nextPaginationToken: 'tok_page_2',
+                  data: Array.from({ length: 15 }, (_, idx) => ({
+                    id: `ps_dup_${idx + 1}`,
+                    score: 1,
+                    title: `Old Review ${idx + 1}`,
+                    text: `Keluhan lama #${idx + 1}`,
+                    date: '2026-12-18T10:00:00.000Z',
+                  })),
+                };
+              }
+              return {
+                nextPaginationToken: null,
+                data: Array.from({ length: 6 }, (_, idx) => ({
+                  id: `ps_new_${idx + 1}`,
+                  score: 2,
+                  title: `New Review ${idx + 1}`,
+                  text: `Keluhan baru di halaman 2 #${idx + 1}`,
+                  date: '2026-12-19T10:00:00.000Z',
+                })),
+              };
+            },
+          };
+
+          const existingPsIds = new Set(Array.from({ length: 15 }, (_, idx) => `ps_dup_${idx + 1}`));
+          const digStats = { skippedExisting: 0, stoppedEarly: false };
+          psMockCalls = 0;
+          const psDigResults = await scrapePlayStore({
+            target: 'com.mock.kasir',
+            mode: 'appId',
+            maxItems: 5,
+            existingIds: existingPsIds,
+            earlyStopDuplicates: 0,
+            dedupeStats: digStats,
+            gplayClient: mockGplay,
+          });
+          assert.equal(psDigResults.length, 5, 'Play Store earlyStop=0 should collect 5 new reviews from page 2');
+          assert.equal(digStats.skippedExisting, 15, 'Play Store earlyStop=0 should skip all 15 page 1 duplicates');
+          assert.equal(digStats.stoppedEarly, false);
+          assert.equal(psMockCalls, 2, 'Play Store earlyStop=0 should paginate to page 2 via nextPaginationToken');
+
+          const earlyStats = { skippedExisting: 0, stoppedEarly: false };
+          psMockCalls = 0;
+          const psEarlyResults = await scrapePlayStore({
+            target: 'com.mock.kasir',
+            mode: 'appId',
+            maxItems: 5,
+            existingIds: existingPsIds,
+            earlyStopDuplicates: DEFAULT_EARLY_STOP_DUPLICATES,
+            dedupeStats: earlyStats,
+            gplayClient: mockGplay,
+          });
+          assert.equal(psEarlyResults.length, 0, 'Play Store earlyStop=12 should stop on page 1');
+          assert.equal(earlyStats.skippedExisting, DEFAULT_EARLY_STOP_DUPLICATES);
+          assert.equal(earlyStats.stoppedEarly, true);
+          assert.equal(psMockCalls, 1, 'Play Store earlyStop=12 must not fetch page 2');
+        }
+
+        // G. Reddit .rss, old.reddit.com, and www.reddit.com HTML scroll past 15 duplicates when earlyStopDuplicates=0
+        {
+          const { scrapeRedditViaPlaywright, scrapeRedditViaRss } = await import('../scrapers/reddit.js');
+          const existing15 = new Set(Array.from({ length: 15 }, (_, idx) => `t3_dig${idx + 1}`));
+
+          const mockDigServer = http.createServer((req, res) => {
+            const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+
+            if (parsed.pathname === '/') {
+              res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+              res.end('<!doctype html><html><body><main>Home</main></body></html>');
+              return;
+            }
+
+            if (parsed.pathname === '/r/indonesia/search.rss') {
+              const afterParam = parsed.searchParams.get('after');
+              const entries =
+                afterParam === 't3_dig15'
+                  ? Array.from({ length: 4 }, (_, idx) => {
+                      const n = idx + 1;
+                      return `<entry>
+  <id>t3_rssnew${n}</id>
+  <title>RSS New Post #${n}</title>
+  <link href="https://www.reddit.com/r/indonesia/comments/rssnew${n}/rss_new_${n}/" />
+  <published>2026-12-19T10:00:00+00:00</published>
+  <category term="indonesia" />
+  <content type="html">&lt;!-- SC_OFF --&gt;&lt;p&gt;Body RSS baru #${n}&lt;/p&gt;&lt;!-- SC_ON --&gt;</content>
+</entry>`;
+                    }).join('\n')
+                  : Array.from({ length: 15 }, (_, idx) => {
+                      const n = idx + 1;
+                      return `<entry>
+  <id>t3_dig${n}</id>
+  <title>RSS Old Post #${n}</title>
+  <link href="https://www.reddit.com/r/indonesia/comments/dig${n}/rss_old_${n}/" />
+  <published>2026-12-18T10:00:00+00:00</published>
+  <category term="indonesia" />
+  <content type="html">&lt;!-- SC_OFF --&gt;&lt;p&gt;Body RSS lama #${n}&lt;/p&gt;&lt;!-- SC_ON --&gt;</content>
+</entry>`;
+                    }).join('\n');
+
+              res.writeHead(200, { 'Content-Type': 'application/atom+xml; charset=utf-8' });
+              res.end(`<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">${entries}</feed>`);
+              return;
+            }
+
+            if (parsed.pathname.endsWith('/search.json')) {
+              res.writeHead(403, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 403 }));
+              return;
+            }
+
+            // Target 1 (old.reddit.com): page 1 has 15 existing items + next link; page 2 has 2 new items
+            if (parsed.pathname === '/old/r/indonesia/search') {
+              const page = parsed.searchParams.get('after') ? 2 : 1;
+              if (page === 1) {
+                const itemsHtml = Array.from({ length: 15 }, (_, idx) => {
+                  const n = idx + 1;
+                  return `<div class="search-result" data-fullname="t3_dig${n}">
+  <a class="search-title" href="/r/indonesia/comments/dig${n}/old_dup_${n}/">Old Reddit Dup #${n}</a>
+  <a class="search-subreddit-link" href="/r/indonesia/">r/indonesia</a>
+</div>`;
+                }).join('\n');
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+                res.end(`<!doctype html><html><body>${itemsHtml}<span class="nextprev"><a rel="nofollow next" href="/old/r/indonesia/search?q=kasir&after=t3_dig15">next</a></span></body></html>`);
+                return;
+              }
+              res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+              res.end(`<!doctype html><html><body>
+<div class="search-result" data-fullname="t3_oldnew1">
+  <a class="search-title" href="/r/indonesia/comments/oldnew1/old_new_1/">Old Reddit New #1</a>
+  <a class="search-subreddit-link" href="/r/indonesia/">r/indonesia</a>
+</div>
+<div class="search-result" data-fullname="t3_oldnew2">
+  <a class="search-title" href="/r/indonesia/comments/oldnew2/old_new_2/">Old Reddit New #2</a>
+  <a class="search-subreddit-link" href="/r/indonesia/">r/indonesia</a>
+</div>
+</body></html>`);
+              return;
+            }
+
+            // Target 2 (www.reddit.com HTML scroll): old.reddit returns 403, modern HTML has 15 existing items on Round 0 + 2 new on Scroll 2
+            if (parsed.pathname === '/old/r/indotech/search') {
+              res.writeHead(403, { 'Content-Type': 'text/plain' });
+              res.end('Forbidden');
+              return;
+            }
+
+            if (parsed.pathname === '/r/indotech/search/') {
+              const initialPosts = Array.from({ length: 15 }, (_, idx) => {
+                const n = idx + 1;
+                return `<shreddit-post id="t3_dig${n}" permalink="/r/indotech/comments/dig${n}/mod_dup_${n}/" post-title="Modern Dup #${n}" subreddit-prefixed-name="r/indotech"><div slot="text-body"><p>Duplikat modern #${n}</p></div></shreddit-post>`;
+              }).join('\n');
+              res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+              res.end(`<!doctype html><html><body style="min-height: 4500px"><main id="feed">${initialPosts}</main>
+<script>
+  let scrollStep = 0;
+  window.addEventListener('scroll', () => {
+    if (window.scrollY < 400 || scrollStep >= 2) return;
+    scrollStep += 1;
+    const post = document.createElement('shreddit-post');
+    post.setAttribute('id', 't3_modnew' + scrollStep);
+    post.setAttribute('permalink', '/r/indotech/comments/modnew' + scrollStep + '/mod_new_' + scrollStep + '/');
+    post.setAttribute('post-title', 'Modern New Post #' + scrollStep);
+    post.setAttribute('subreddit-prefixed-name', 'r/indotech');
+    post.innerHTML = '<div slot="text-body"><p>Post baru setelah scroll #' + scrollStep + '</p></div>';
+    document.getElementById('feed').appendChild(post);
+  });
+</script></body></html>`);
+              return;
+            }
+
+            res.writeHead(404);
+            res.end('Not found');
+          });
+
+          await new Promise<void>((resolve) => mockDigServer.listen(0, '127.0.0.1', () => resolve()));
+          const digAddr = mockDigServer.address() as AddressInfo;
+          const digBase = `http://127.0.0.1:${digAddr.port}`;
+
+          try {
+            const rssStats = { skippedExisting: 0, stoppedEarly: false };
+            const rssDigPosts = await scrapeRedditViaRss({
+              subreddits: ['indonesia'],
+              searchQuery: 'kasir',
+              sort: 'new',
+              timeFilter: 'year',
+              pageLimit: 25,
+              maxPages: 3,
+              maxItems: 4,
+              userAgent: 'athena-smoke-test',
+              baseUrl: digBase,
+              targetDesc: 'r/indonesia',
+              existingIds: existing15,
+              earlyStopDuplicates: 0,
+              dedupeStats: rssStats,
+              log: () => {},
+            });
+            assert.equal(rssDigPosts.length, 4, 'Reddit RSS earlyStop=0 should collect 4 new posts from page 2');
+            assert.equal(rssStats.skippedExisting, 15, 'Reddit RSS earlyStop=0 should skip all 15 page 1 duplicates');
+            assert.equal(rssStats.stoppedEarly, false);
+
+            const pwDigStats = { skippedExisting: 0, stoppedEarly: false };
+            const pwDigPosts = await scrapeRedditViaPlaywright({
+              subreddits: ['indonesia', 'indotech'],
+              searchQuery: 'kasir',
+              sort: 'new',
+              timeFilter: 'year',
+              pageLimit: 25,
+              maxPages: 3,
+              maxItems: 4,
+              baseUrl: digBase,
+              targetDesc: 'r/indonesia+indotech',
+              existingIds: existing15,
+              earlyStopDuplicates: 0,
+              dedupeStats: pwDigStats,
+              log: () => {},
+            });
+            const pwDigIds = pwDigPosts.map((p) => p.external_id);
+            assert.ok(pwDigIds.includes('t3_oldnew1') && pwDigIds.includes('t3_oldnew2'), `Expected old.reddit.com page 2 posts, got ${JSON.stringify(pwDigIds)}`);
+            assert.ok(pwDigIds.includes('t3_modnew1'), `Expected www.reddit.com scrolled posts, got ${JSON.stringify(pwDigIds)}`);
+            assert.ok(pwDigStats.skippedExisting >= 15, `Expected >= 15 skipped in Playwright dig test, got ${pwDigStats.skippedExisting}`);
+            assert.equal(pwDigStats.stoppedEarly, false);
+          } finally {
+            await new Promise<void>((resolve) => mockDigServer.close(() => resolve()));
+          }
+        }
+
         console.log(
-          '[smoke:phase2] PASS: Smart Deduplication verified (partial-overlap quota fill, sort=new early stop on page 1, sort=top no early stop, skipExisting=false DB dedupe)'
+          '[smoke:phase2] PASS: Smart Deduplication verified (manual dig past 15 duplicates across Reddit .json/.rss/old/www & Play Store, earlyStopOnDuplicates=true early stop, sort=top no early stop, skipExisting=false DB dedupe)'
         );
       } finally {
         delete process.env.REDDIT_BASE_URL;

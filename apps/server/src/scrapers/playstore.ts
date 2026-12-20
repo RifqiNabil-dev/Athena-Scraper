@@ -18,6 +18,7 @@ export interface PlayStoreScrapeOptions {
   existingIds?: ReadonlySet<string>;
   earlyStopDuplicates?: number;
   dedupeStats?: ScrapeDedupeStats;
+  gplayClient?: GplayApi;
   onLog?: ScrapeLogger;
 }
 
@@ -40,7 +41,7 @@ interface GplayAppItem {
   title?: string;
 }
 
-interface GplayApi {
+export interface GplayApi {
   sort?: {
     NEWEST?: number;
     RATING?: number;
@@ -280,7 +281,7 @@ export async function scrapePlayStore(
     throw new Error('Play Store rating filter must include at least one star rating (1-5)');
   }
 
-  const gplay = await loadGplay();
+  const gplay = options.gplayClient ?? (await loadGplay());
   const apps = await resolveTargetApps(gplay, {
     target: options.target,
     mode,
@@ -315,7 +316,9 @@ export async function scrapePlayStore(
     const remainingTotal = maxItems - results.length;
     const remainingApps = apps.length - appIdx;
     const perAppQuota = Math.ceil(remainingTotal / remainingApps);
-    const maxPages = Math.min(10, Math.max(4, Math.ceil(perAppQuota / 10)));
+    const baseMaxPages = Math.min(10, Math.max(4, Math.ceil(perAppQuota / 10)));
+    const maxPages =
+      earlyStopDuplicates === 0 ? Math.min(10, Math.max(8, baseMaxPages)) : baseMaxPages;
 
     let appCollected = 0;
     let consecutiveExisting = 0;
@@ -388,8 +391,18 @@ export async function scrapePlayStore(
         pageMatched += 1;
       }
 
+      const nextToken = response?.nextPaginationToken ?? undefined;
+      const willContinueNextPage =
+        !appStoppedEarly &&
+        results.length < maxItems &&
+        appCollected < perAppQuota &&
+        page < maxPages &&
+        Boolean(nextToken) &&
+        nextToken !== nextPaginationToken &&
+        batch.length > 0;
+
       log(
-        `[playstore] ${app.appId} page ${page}: fetched ${batch.length}, matched ${pageMatched}${pageSkippedExisting > 0 ? `, skippedExisting ${pageSkippedExisting}` : ''} (${results.length}/${maxItems} total)`,
+        `[playstore] ${app.appId} page ${page}: fetched ${batch.length}, matched ${pageMatched}${pageSkippedExisting > 0 ? `, skippedExisting ${pageSkippedExisting}` : ''} (${results.length}/${maxItems} total)${pageMatched === 0 && pageSkippedExisting > 0 && willContinueNextPage ? ' — melewati review lama, lanjut halaman berikutnya...' : ''}`,
         'info'
       );
 
@@ -401,8 +414,8 @@ export async function scrapePlayStore(
         break;
       }
 
-      nextPaginationToken = response?.nextPaginationToken ?? undefined;
-      if (!nextPaginationToken || batch.length === 0) break;
+      if (!nextToken || nextToken === nextPaginationToken || batch.length === 0) break;
+      nextPaginationToken = nextToken;
     }
   }
 

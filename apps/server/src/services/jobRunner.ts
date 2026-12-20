@@ -24,9 +24,13 @@ import {
 } from '../scrapers/types.js';
 
 export interface PlayStoreJobInput
-  extends Omit<PlayStoreScrapeOptions, 'onLog' | 'existingIds' | 'dedupeStats'> {
+  extends Omit<
+    PlayStoreScrapeOptions,
+    'onLog' | 'existingIds' | 'dedupeStats' | 'gplayClient'
+  > {
   source: 'playstore';
   skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
   earlyStopDuplicates?: number;
 }
 
@@ -34,6 +38,7 @@ export interface RedditJobInput
   extends Omit<RedditScrapeOptions, 'onLog' | 'existingIds' | 'dedupeStats'> {
   source: 'reddit';
   skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
   earlyStopDuplicates?: number;
 }
 
@@ -41,6 +46,7 @@ export interface ThreadsJobInput
   extends Omit<SocialScrapeOptions, 'platform' | 'onLog' | 'existingIds' | 'dedupeStats'> {
   source: 'threads';
   skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
   earlyStopDuplicates?: number;
 }
 
@@ -48,6 +54,7 @@ export interface XJobInput
   extends Omit<SocialScrapeOptions, 'platform' | 'onLog' | 'existingIds' | 'dedupeStats'> {
   source: 'x';
   skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
   earlyStopDuplicates?: number;
 }
 
@@ -295,10 +302,11 @@ async function runJobInBackground(
 
   try {
     const skipExisting = input.skipExisting !== false;
-    const earlyStopDuplicates =
+    const configuredEarlyStop =
       input.earlyStopDuplicates !== undefined && Number.isFinite(input.earlyStopDuplicates)
         ? Math.max(0, Math.trunc(input.earlyStopDuplicates))
         : DEFAULT_EARLY_STOP_DUPLICATES;
+    const earlyStopDuplicates = input.earlyStopOnDuplicates ? configuredEarlyStop : 0;
     const dedupeStats: ScrapeDedupeStats = {
       skippedExisting: 0,
       stoppedEarly: false,
@@ -307,7 +315,7 @@ async function runJobInBackground(
 
     if (skipExisting && existingIds && existingIds.size > 0) {
       onLog(
-        `Smart dedupe aktif: ${existingIds.size} ID lama dimuat dari SQLite (earlyStop=${earlyStopDuplicates})`,
+        `Smart dedupe aktif: ${existingIds.size} ID lama dimuat dari SQLite (earlyStop=${earlyStopDuplicates > 0 ? earlyStopDuplicates : 'off/lanjut cari next post'})`,
         'info'
       );
     }

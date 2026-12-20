@@ -57,6 +57,7 @@ export interface SchedulerConfig {
   redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
   maxItems: number;
   skipExisting: boolean;
+  earlyStopOnDuplicates: boolean;
   autoAnalyze: boolean;
   analyzeLimit: number;
   lastRunAt: string | null;
@@ -103,6 +104,7 @@ export type UpdateSchedulerInput = Partial<
     | 'redditTimeFilter'
     | 'maxItems'
     | 'skipExisting'
+    | 'earlyStopOnDuplicates'
     | 'autoAnalyze'
     | 'analyzeLimit'
   >
@@ -191,6 +193,7 @@ export interface PlayStoreRunInput {
   maxItems?: number;
   maxApps?: number;
   skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
 }
 
 export interface RedditRunInput {
@@ -201,6 +204,7 @@ export interface RedditRunInput {
   timeFilter?: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
   maxItems?: number;
   skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
 }
 
 export interface SocialRunInput {
@@ -209,6 +213,7 @@ export interface SocialRunInput {
   maxItems?: number;
   headless?: boolean;
   skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
 }
 
 export type RunJobPayload = PlayStoreRunInput | RedditRunInput | SocialRunInput;
@@ -255,6 +260,7 @@ export interface JobStatusEvent {
   items_found: number;
   inserted_count?: number;
   duplicate_count?: number;
+  stopped_early?: boolean;
   error?: string;
   finished_at: string | null;
 }

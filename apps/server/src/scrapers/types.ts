@@ -9,6 +9,18 @@ export interface ScrapeDedupeStats {
   stoppedEarly: boolean;
 }
 
+export interface ScrapeDedupeOptions {
+  existingIds?: ReadonlySet<string>;
+  earlyStopDuplicates?: number;
+  dedupeStats?: ScrapeDedupeStats;
+}
+
+export interface JobDedupeOptions {
+  skipExisting?: boolean;
+  earlyStopOnDuplicates?: boolean;
+  earlyStopDuplicates?: number;
+}
+
 export interface NormalizedRawPost {
   external_id: string;
   url: string;

@@ -747,6 +747,7 @@ async function fetchRssPagesForSubreddits(params: {
 
     let pageAdded = 0;
     let pageSkipped = 0;
+    let pageFilteredSub = 0;
     let pageStoppedEarly = false;
     for (const entry of entries) {
       if (results.length >= maxItems) break;
@@ -755,6 +756,7 @@ async function fetchRssPagesForSubreddits(params: {
         const urlInfo = extractSubredditAndPostIdFromUrl(entry.url);
         const prefixSub = entry.content.match(/^\[r\/([A-Za-z0-9_]+)\]/i)?.[1] ?? '';
         if (!isAllowedRedditSubreddit(urlInfo?.subreddit || prefixSub, subreddits)) {
+          pageFilteredSub += 1;
           continue;
         }
       }
@@ -793,7 +795,12 @@ async function fetchRssPagesForSubreddits(params: {
       break;
     }
 
-    if (!lastFullname || lastFullname === after || entries.length === 0 || (pageAdded === 0 && pageSkipped === 0)) {
+    if (
+      !lastFullname ||
+      lastFullname === after ||
+      entries.length === 0 ||
+      (pageAdded === 0 && pageSkipped === 0 && pageFilteredSub === 0)
+    ) {
       break;
     }
     after = lastFullname;
@@ -876,7 +883,9 @@ export async function scrapeRedditViaRss(params: {
 
     let anySubSucceeded = false;
     let lastSplitErr: unknown = err;
-    const pagesPerSub = Math.max(1, Math.min(2, maxPages));
+    const splitPageCap =
+      !tracker.earlyStopEnabled && (tracker.existingIds?.size ?? 0) > 0 ? 4 : 2;
+    const pagesPerSub = Math.max(1, Math.min(splitPageCap, maxPages));
 
     for (let i = 0; i < splitSubs.length; i += 1) {
       if (results.length >= maxItems) break;
@@ -1824,7 +1833,10 @@ export async function scrapeRedditViaPlaywright(params: {
           subreddits.length > 0
             ? subreddits.map((sub) => ({ subs: [sub], desc: `r/${sub}` }))
             : [{ subs: [] as string[], desc: 'global' }];
-        const pagesPerTarget = targets.length > 1 ? Math.max(1, Math.min(3, maxPages)) : maxPages;
+        const perTargetCap =
+          !tracker.earlyStopEnabled && (tracker.existingIds?.size ?? 0) > 0 ? 5 : 3;
+        const pagesPerTarget =
+          targets.length > 1 ? Math.max(1, Math.min(perTargetCap, maxPages)) : maxPages;
 
         for (let tIdx = 0; tIdx < targets.length; tIdx += 1) {
           if (results.length >= maxItems) break;
@@ -1955,8 +1967,8 @@ export async function scrapeRedditViaPlaywright(params: {
                 break;
               }
 
+              if (!summary.after || summary.after === after || summary.receivedCount === 0) break;
               after = summary.after;
-              if (!after || summary.receivedCount === 0) break;
             } else {
               log(
                 `[reddit][playwright][json] ${target.desc} (hal ${pageNum}): status=${fetchRes.status}${fetchRes.status === 403 ? ' (ditolak 403)' : ''}, validJson=${validJson}, children=0${fetchRes.fetchError ? `, error=${fetchRes.fetchError}` : ''}`,
@@ -2048,8 +2060,11 @@ export async function scrapeRedditViaPlaywright(params: {
 
               if (
                 !extracted.nextHref ||
+                extracted.nextHref === nextHtmlUrl ||
                 extracted.items.length === 0 ||
-                (appended.added === 0 && appended.skippedExisting === 0)
+                (appended.added === 0 &&
+                  appended.skippedExisting === 0 &&
+                  appended.rejectedForeignSub === 0)
               ) {
                 break;
               }
@@ -2146,12 +2161,26 @@ export async function scrapeRedditViaPlaywright(params: {
                 }
 
                 if (!targetModernStoppedEarly && !round0.isEmptyState && results.length < maxItems) {
+                  const maxModernScrollRounds =
+                    !tracker.earlyStopEnabled && (tracker.existingIds?.size ?? 0) > 0
+                      ? Math.min(10, Math.max(6, Math.ceil(maxItems / 5) + 4))
+                      : Math.min(6, Math.max(2, Math.ceil(maxItems / 10)));
                   let prevFoundCount = round0.items.length;
-                  for (let scrollRound = 1; scrollRound <= 2; scrollRound += 1) {
+                  let modernStagnantRounds = 0;
+                  for (let scrollRound = 1; scrollRound <= maxModernScrollRounds; scrollRound += 1) {
                     if (results.length >= maxItems || targetModernStoppedEarly) break;
-                    await mainPage.evaluate(() => {
-                      window.scrollBy(0, Math.max(900, Math.floor(window.innerHeight * 1.4)));
-                    });
+                    await mainPage.evaluate((jumpNearBottom: boolean) => {
+                      const step = Math.max(900, Math.floor(window.innerHeight * 1.4));
+                      if (jumpNearBottom) {
+                        const targetY = Math.max(
+                          window.scrollY + step,
+                          document.documentElement.scrollHeight - window.innerHeight
+                        );
+                        window.scrollTo(0, targetY);
+                      } else {
+                        window.scrollBy(0, step);
+                      }
+                    }, targetModernSkippedExisting > 0);
                     await sleep(1600);
 
                     const scrolled = await extractModernRedditDomItems(mainPage, allowedHost);
@@ -2178,9 +2207,24 @@ export async function scrapeRedditViaPlaywright(params: {
                     }
 
                     if (
-                      scrollRound === 1 &&
-                      scrolled.items.length <= prevFoundCount &&
-                      prevFoundCount === 0
+                      appendedScroll.added > 0 ||
+                      appendedScroll.skippedExisting > 0 ||
+                      scrolled.items.length > prevFoundCount
+                    ) {
+                      modernStagnantRounds = 0;
+                      if (appendedScroll.added === 0 && appendedScroll.skippedExisting > 0) {
+                        log(
+                          `[reddit][playwright] www.reddit.com HTML (${target.desc}) scroll #${scrollRound}: melewati ${appendedScroll.skippedExisting} post lama, lanjut scroll...`,
+                          'info'
+                        );
+                      }
+                    } else {
+                      modernStagnantRounds += 1;
+                    }
+
+                    if (
+                      (scrollRound === 1 && scrolled.items.length === 0 && prevFoundCount === 0) ||
+                      modernStagnantRounds >= 2
                     ) {
                       break;
                     }
@@ -2269,7 +2313,6 @@ export async function scrapeReddit(
   const baseUrl = resolveRedditBaseUrl();
   const realRedditHost = isRealRedditBaseUrl(baseUrl);
   const pageLimit = Math.min(100, Math.max(25, maxItems * 2));
-  const maxPages = Math.min(10, Math.max(3, Math.ceil(maxItems / 15)));
   const results: NormalizedRawPost[] = [];
   const seenIds = new Set<string>();
   const tracker = createRedditDedupeTracker({
@@ -2278,6 +2321,11 @@ export async function scrapeReddit(
     earlyStopDuplicates: options.earlyStopDuplicates,
     dedupeStats: options.dedupeStats,
   });
+  const baseMaxPages = Math.min(10, Math.max(3, Math.ceil(maxItems / 15)));
+  const maxPages =
+    !tracker.earlyStopEnabled && (options.existingIds?.size ?? 0) > 0
+      ? Math.min(10, Math.max(6, baseMaxPages))
+      : baseMaxPages;
 
   const targetDesc = subreddits.length > 0 ? `r/${subreddits.join('+')}` : 'global';
   const redditProfileReady = realRedditHost && getSocialProfileStatus('reddit').initialized;
@@ -2522,8 +2570,8 @@ export async function scrapeReddit(
       break;
     }
 
+    if (!summary.after || summary.after === after || summary.receivedCount === 0) break;
     after = summary.after;
-    if (!after || summary.receivedCount === 0) break;
   }
 
   log(`[reddit] Finished scraping: ${results.length} post(s) collected`, 'success');

@@ -23,6 +23,7 @@ interface SchedulerApiResponse {
     target: string;
     maxItems: number;
     skipExisting: boolean;
+    earlyStopOnDuplicates: boolean;
     autoAnalyze: boolean;
     analyzeLimit: number;
     lastRunAt: string | null;
@@ -243,6 +244,12 @@ async function run(): Promise<void> {
     assert.equal(initialState.data.enabled, false);
     assert.equal(initialState.data.cronExpression, '0 9 * * 1');
     assert.equal(initialState.data.analyzeLimit, 35, 'Expected default scheduler analyzeLimit=35');
+    assert.equal(initialState.data.skipExisting, true, 'Expected default scheduler skipExisting=true');
+    assert.equal(
+      initialState.data.earlyStopOnDuplicates,
+      true,
+      'Expected default scheduler earlyStopOnDuplicates=true'
+    );
     assert.equal(initialState.runtime.taskScheduled, false);
     assert.equal(
       initialState.runtime.configPath,
@@ -250,8 +257,12 @@ async function run(): Promise<void> {
       'Expected safe relative runtime.configPath'
     );
 
-    // Verify legacy scheduler.json with analyzeLimit=100 & missing skipExisting is safely migrated without resetting other fields
-    const { skipExisting: _omittedSkip, ...legacyBase } = initialState.data;
+    // Verify legacy scheduler.json with analyzeLimit=100 & missing skipExisting/earlyStopOnDuplicates is safely migrated without resetting other fields
+    const {
+      skipExisting: _omittedSkip,
+      earlyStopOnDuplicates: _omittedEarlyStop,
+      ...legacyBase
+    } = initialState.data;
     const legacyPayload = {
       ...legacyBase,
       cronExpression: '0 8 * * *',
@@ -269,6 +280,11 @@ async function run(): Promise<void> {
       migratedState.data.skipExisting,
       true,
       'Expected missing skipExisting in legacy scheduler.json to migrate safely to true'
+    );
+    assert.equal(
+      migratedState.data.earlyStopOnDuplicates,
+      true,
+      'Expected missing earlyStopOnDuplicates in legacy scheduler.json to migrate safely to true'
     );
     assert.equal(
       migratedState.data.target,
@@ -450,6 +466,11 @@ async function run(): Promise<void> {
           await panel.locator('#scheduler-skip-existing-toggle').isChecked(),
           true,
           'Expected Scheduler "Lewati Postingan Lama" toggle to be checked by default'
+        );
+        assert.equal(
+          await panel.locator('#scheduler-early-stop-toggle').isChecked(),
+          true,
+          'Expected Scheduler "Berhenti Cepat Saat Duplikat" toggle to be checked (ON) by default'
         );
 
         await panel.locator('#scheduler-source').selectOption('playstore');

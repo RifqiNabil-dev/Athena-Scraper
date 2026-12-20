@@ -66,6 +66,7 @@ interface SchedulerDraft {
   redditTimeFilter: 'hour' | 'day' | 'week' | 'month' | 'year' | 'all';
   maxItems: number;
   skipExisting: boolean;
+  earlyStopOnDuplicates: boolean;
   autoAnalyze: boolean;
   analyzeLimit: number;
 }
@@ -87,6 +88,7 @@ function configToDraft(cfg: SchedulerConfig): SchedulerDraft {
     redditTimeFilter: cfg.redditTimeFilter,
     maxItems: cfg.maxItems,
     skipExisting: cfg.skipExisting ?? true,
+    earlyStopOnDuplicates: cfg.earlyStopOnDuplicates ?? true,
     autoAnalyze: cfg.autoAnalyze,
     analyzeLimit: cfg.analyzeLimit,
   };
@@ -108,6 +110,7 @@ const INITIAL_DRAFT: SchedulerDraft = {
   redditTimeFilter: 'week',
   maxItems: 50,
   skipExisting: true,
+  earlyStopOnDuplicates: true,
   autoAnalyze: true,
   analyzeLimit: GEMINI_DEFAULT_BATCH,
 };
@@ -179,6 +182,7 @@ export function SchedulerPanel({
       redditTimeFilter: merged.redditTimeFilter,
       maxItems: Math.max(1, Math.min(upperMax, Math.trunc(merged.maxItems) || 50)),
       skipExisting: merged.skipExisting,
+      earlyStopOnDuplicates: merged.earlyStopOnDuplicates,
       autoAnalyze: merged.autoAnalyze,
       analyzeLimit: Math.max(
         GEMINI_MIN_BATCH,
@@ -529,7 +533,7 @@ export function SchedulerPanel({
               ) : null}
             </div>
 
-            <div className="rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-3 py-2">
+            <div className="space-y-2.5 rounded-xl border-2 border-[#0B0B0F] bg-[#262630] px-3 py-2.5">
               <NeoToggle
                 id="scheduler-skip-existing-toggle"
                 checked={draft.skipExisting}
@@ -541,6 +545,20 @@ export function SchedulerPanel({
                 description="Hemat waktu & kuota jadwal rutin"
                 accent="mint"
               />
+              <div className="border-t border-[#15151A] pt-2">
+                <NeoToggle
+                  id="scheduler-early-stop-toggle"
+                  checked={draft.skipExisting ? draft.earlyStopOnDuplicates : false}
+                  disabled={!draft.skipExisting}
+                  onChange={(checked) => {
+                    setDraft((prev) => ({ ...prev, earlyStopOnDuplicates: checked }));
+                    setFeedback(null);
+                  }}
+                  label="Berhenti Cepat Saat Duplikat"
+                  description="Hentikan scroll jika ketemu 12 data lama berturut-turut"
+                  accent="yellow"
+                />
+              </div>
             </div>
             </div>
           </section>
