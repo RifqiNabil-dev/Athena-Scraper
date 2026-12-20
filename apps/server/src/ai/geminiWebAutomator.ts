@@ -25,6 +25,10 @@ const DEFAULT_GEMINI_LOGIN_URL = 'https://gemini.google.com';
 const DEFAULT_RESPONSE_TIMEOUT_MS = 180_000;
 const DEFAULT_STABILITY_MS = 3_000;
 const POLL_INTERVAL_MS = 500;
+const POST_INSERT_SETTLE_MS = 350;
+const SEND_BUTTON_READY_TIMEOUT_MS = 6_000;
+const SUBMIT_VERIFY_WINDOW_MS = 2_800;
+const SUBMIT_FAIL_FAST_GRACE_MS = 5_000;
 
 const EDITOR_SELECTORS = [
   'rich-textarea div[contenteditable="true"]',
@@ -41,9 +45,19 @@ const SEND_BUTTON_SELECTORS = [
   'button.send-button:not(.stop)',
   'button[aria-label*="Send message" i]',
   'button[aria-label*="Kirim pesan" i]',
+  'button[aria-label*="Kirim perintah" i]',
   'button[aria-label="Send" i]',
   'button[aria-label="Kirim" i]',
+  'button[aria-label*="Submit" i]',
   'button[data-test-id="send-button"]',
+  'button.submit:not(.stop)',
+] as const;
+
+const USER_QUERY_SELECTORS = [
+  'user-query',
+  'user-query-content',
+  '[data-message-author-role="user"]',
+  '.user-query-container',
 ] as const;
 
 const STOP_BUTTON_SELECTORS = [
@@ -314,12 +328,13 @@ async function insertPromptInstantly(editor: Locator, promptText: string): Promi
       htmlEl.dispatchEvent(
         new InputEvent('input', {
           bubbles: true,
+          composed: true,
           cancelable: true,
           inputType: 'insertText',
           data: text,
         })
       );
-      htmlEl.dispatchEvent(new Event('change', { bubbles: true }));
+      htmlEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       return htmlEl.value.trim().length;
     }
 
@@ -341,45 +356,565 @@ async function insertPromptInstantly(editor: Locator, promptText: string): Promi
 
     if (!inserted || (htmlEl.innerText || htmlEl.textContent || '').trim().length === 0) {
       htmlEl.innerText = text;
-      htmlEl.dispatchEvent(
-        new InputEvent('input', {
-          bubbles: true,
-          cancelable: true,
-          inputType: 'insertText',
-          data: text,
-        })
-      );
-      htmlEl.dispatchEvent(new Event('change', { bubbles: true }));
     }
+
+    // Always dispatch input & change so Angular/Quill updates form state and enables the send button
+    htmlEl.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+        inputType: 'insertText',
+      })
+    );
+    htmlEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
 
     return (htmlEl.innerText || htmlEl.textContent || '').trim().length;
   }, promptText);
 
   if (populatedLength === 0) {
     await editor.fill(promptText);
+    await editor.evaluate((el) => {
+      const htmlEl = el as HTMLElement;
+      htmlEl.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+          inputType: 'insertText',
+        })
+      );
+      htmlEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    });
   }
+
+  // Give Angular/Quill a brief settle window to finish processing long prompts (20k–30k chars)
+  await sleep(POST_INSERT_SETTLE_MS);
 }
 
-async function clickSendButton(page: Page, editor: Locator): Promise<void> {
-  const deadline = Date.now() + 5_000;
+interface ActiveSendButtonMatch {
+  button: Locator;
+  selector: string;
+}
 
-  while (Date.now() < deadline) {
-    for (const selector of SEND_BUTTON_SELECTORS) {
-      const btn = page.locator(selector).first();
+async function findActiveSendButton(page: Page): Promise<ActiveSendButtonMatch | null> {
+  for (const selector of SEND_BUTTON_SELECTORS) {
+    const candidates = page.locator(selector);
+    let count = 0;
+    try {
+      count = Math.min(await candidates.count(), 5);
+    } catch {
+      continue;
+    }
+
+    for (let i = 0; i < count; i += 1) {
+      const btn = candidates.nth(i);
       try {
-        if ((await btn.isVisible()) && (await btn.isEnabled())) {
-          await btn.click();
-          return;
+        if (!(await btn.isVisible()) || !(await btn.isEnabled())) {
+          continue;
+        }
+
+        const isDomReady = await btn.evaluate((el) => {
+          const buttonEl = el as HTMLButtonElement;
+          if (buttonEl.disabled) {
+            return false;
+          }
+          const ariaDisabled = (buttonEl.getAttribute('aria-disabled') || '').trim().toLowerCase();
+          if (ariaDisabled === 'true') {
+            return false;
+          }
+          if (
+            buttonEl.classList.contains('disabled') ||
+            buttonEl.classList.contains('mat-mdc-button-disabled') ||
+            buttonEl.classList.contains('stop')
+          ) {
+            return false;
+          }
+          const ariaLabel = (buttonEl.getAttribute('aria-label') || '').trim();
+          if (/\b(stop|hentikan)\b/i.test(ariaLabel)) {
+            return false;
+          }
+          return true;
+        });
+
+        if (isDomReady) {
+          return { button: btn, selector };
         }
       } catch {
-        // Continue trying selectors
+        // Ignore transient DOM detachment and continue checking candidates
       }
+    }
+  }
+
+  return null;
+}
+
+async function waitForActiveSendButton(
+  page: Page,
+  timeoutMs: number
+): Promise<ActiveSendButtonMatch | null> {
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const match = await findActiveSendButton(page);
+    if (match) {
+      return match;
     }
     await sleep(200);
   }
 
-  // Fallback to Enter if no send button selector matched
-  await editor.press('Enter');
+  return findActiveSendButton(page);
+}
+
+interface DomSubmissionMetrics {
+  editorFound: boolean;
+  editorLength: number;
+  userQueryCount: number;
+}
+
+async function readDomSubmissionMetrics(page: Page): Promise<DomSubmissionMetrics> {
+  return page.evaluate(
+    ({ editorSelectors, userQuerySelectors }) => {
+      let editorFound = false;
+      let editorLength = 0;
+
+      for (const sel of editorSelectors) {
+        const nodes = document.querySelectorAll(sel);
+        for (const node of Array.from(nodes)) {
+          const htmlEl = node as HTMLElement;
+          const rect = htmlEl.getBoundingClientRect();
+          const style = window.getComputedStyle(htmlEl);
+          if (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            style.visibility !== 'hidden' &&
+            style.display !== 'none'
+          ) {
+            editorFound = true;
+            if (htmlEl instanceof HTMLTextAreaElement || htmlEl instanceof HTMLInputElement) {
+              editorLength = htmlEl.value.trim().length;
+            } else {
+              editorLength = (htmlEl.innerText || htmlEl.textContent || '').trim().length;
+            }
+            break;
+          }
+        }
+        if (editorFound) break;
+      }
+
+      let userQueryCount = 0;
+      for (const sel of userQuerySelectors) {
+        const found = document.querySelectorAll(sel);
+        if (found.length > 0) {
+          userQueryCount = found.length;
+          break;
+        }
+      }
+
+      return {
+        editorFound,
+        editorLength,
+        userQueryCount,
+      };
+    },
+    {
+      editorSelectors: [...EDITOR_SELECTORS],
+      userQuerySelectors: [...USER_QUERY_SELECTORS],
+    }
+  );
+}
+
+interface SubmissionBaseline {
+  initialResponseCount: number;
+  initialUserQueryCount: number;
+  shrinkThreshold: number;
+}
+
+interface SubmissionCheckState {
+  submitted: boolean;
+  reason: string | null;
+  editorFound: boolean;
+  editorLength: number;
+  isStopVisible: boolean;
+  responseCount: number;
+  userQueryCount: number;
+}
+
+async function checkPromptSubmitted(
+  page: Page,
+  baseline: SubmissionBaseline
+): Promise<SubmissionCheckState> {
+  const [snap, domMetrics] = await Promise.all([
+    readResponseSnapshot(page),
+    readDomSubmissionMetrics(page),
+  ]);
+
+  if (snap.isStopVisible) {
+    return {
+      submitted: true,
+      reason: 'stop-button-visible',
+      editorFound: domMetrics.editorFound,
+      editorLength: domMetrics.editorLength,
+      isStopVisible: snap.isStopVisible,
+      responseCount: snap.responseCount,
+      userQueryCount: domMetrics.userQueryCount,
+    };
+  }
+
+  if (snap.responseCount > baseline.initialResponseCount) {
+    return {
+      submitted: true,
+      reason: 'model-response-added',
+      editorFound: domMetrics.editorFound,
+      editorLength: domMetrics.editorLength,
+      isStopVisible: snap.isStopVisible,
+      responseCount: snap.responseCount,
+      userQueryCount: domMetrics.userQueryCount,
+    };
+  }
+
+  if (domMetrics.userQueryCount > baseline.initialUserQueryCount) {
+    return {
+      submitted: true,
+      reason: 'user-query-added',
+      editorFound: domMetrics.editorFound,
+      editorLength: domMetrics.editorLength,
+      isStopVisible: snap.isStopVisible,
+      responseCount: snap.responseCount,
+      userQueryCount: domMetrics.userQueryCount,
+    };
+  }
+
+  if (domMetrics.editorFound && domMetrics.editorLength < baseline.shrinkThreshold) {
+    return {
+      submitted: true,
+      reason: 'editor-cleared',
+      editorFound: domMetrics.editorFound,
+      editorLength: domMetrics.editorLength,
+      isStopVisible: snap.isStopVisible,
+      responseCount: snap.responseCount,
+      userQueryCount: domMetrics.userQueryCount,
+    };
+  }
+
+  return {
+    submitted: false,
+    reason: null,
+    editorFound: domMetrics.editorFound,
+    editorLength: domMetrics.editorLength,
+    isStopVisible: snap.isStopVisible,
+    responseCount: snap.responseCount,
+    userQueryCount: domMetrics.userQueryCount,
+  };
+}
+
+async function waitForSubmissionConfirmation(
+  page: Page,
+  baseline: SubmissionBaseline,
+  windowMs: number
+): Promise<SubmissionCheckState> {
+  const deadline = Date.now() + windowMs;
+  let lastState = await checkPromptSubmitted(page, baseline);
+  if (lastState.submitted) {
+    return lastState;
+  }
+
+  while (Date.now() < deadline) {
+    await sleep(250);
+    lastState = await checkPromptSubmitted(page, baseline);
+    if (lastState.submitted) {
+      return lastState;
+    }
+  }
+
+  return lastState;
+}
+
+async function collectInputAreaButtonDiagnostics(page: Page): Promise<string[]> {
+  try {
+    return await page.evaluate(
+      ({ editorSelectors }) => {
+        let editorEl: HTMLElement | null = null;
+        for (const sel of editorSelectors) {
+          const nodes = document.querySelectorAll(sel);
+          for (const node of Array.from(nodes)) {
+            const htmlEl = node as HTMLElement;
+            const rect = htmlEl.getBoundingClientRect();
+            const style = window.getComputedStyle(htmlEl);
+            if (
+              rect.width > 0 &&
+              rect.height > 0 &&
+              style.visibility !== 'hidden' &&
+              style.display !== 'none'
+            ) {
+              editorEl = htmlEl;
+              break;
+            }
+          }
+          if (editorEl) break;
+        }
+
+        let scopeRoot: ParentNode = document.body;
+        if (editorEl) {
+          const namedContainer = editorEl.closest(
+            '.input-area-container, input-container, .text-input-field, form, footer'
+          );
+          if (namedContainer && namedContainer.querySelectorAll('button, [role="button"]').length > 0) {
+            scopeRoot = namedContainer;
+          } else {
+            let parent: HTMLElement | null = editorEl.parentElement;
+            for (let depth = 0; depth < 5 && parent; depth += 1) {
+              if (parent.querySelectorAll('button, [role="button"]').length > 0) {
+                scopeRoot = parent;
+                break;
+              }
+              parent = parent.parentElement;
+            }
+          }
+        }
+
+        let candidates = Array.from(scopeRoot.querySelectorAll('button, [role="button"]'));
+        const diagnostics: string[] = [];
+
+        for (let pass = 0; pass < 2; pass += 1) {
+          for (const node of candidates) {
+            const btn = node as HTMLButtonElement;
+            const rect = btn.getBoundingClientRect();
+            const style = window.getComputedStyle(btn);
+            if (
+              rect.width <= 0 ||
+              rect.height <= 0 ||
+              style.visibility === 'hidden' ||
+              style.display === 'none'
+            ) {
+              continue;
+            }
+            const ariaLabel = (btn.getAttribute('aria-label') || '').trim() || '(none)';
+            const cls = (btn.className && typeof btn.className === 'string'
+              ? btn.className.trim().replace(/\s+/g, '.')
+              : '') || '(none)';
+            const disabled = Boolean(btn.disabled);
+            const ariaDisabled = (btn.getAttribute('aria-disabled') || '').trim() || '(none)';
+            const testId = (btn.getAttribute('data-test-id') || '').trim() || '(none)';
+            diagnostics.push(
+              `aria-label="${ariaLabel}" class="${cls}" disabled=${disabled} aria-disabled="${ariaDisabled}" data-test-id="${testId}"`
+            );
+            if (diagnostics.length >= 10) {
+              break;
+            }
+          }
+          if (diagnostics.length > 0 || scopeRoot === document.body) {
+            break;
+          }
+          scopeRoot = document.body;
+          candidates = Array.from(document.body.querySelectorAll('button, [role="button"]'));
+        }
+
+        return diagnostics;
+      },
+      { editorSelectors: [...EDITOR_SELECTORS] }
+    );
+  } catch {
+    return [];
+  }
+}
+
+interface SubmitPromptOptions {
+  initialResponseCount: number;
+  initialUserQueryCount: number;
+  expectedPromptLength: number;
+  log: (msg: string, level?: LogLevel, meta?: Record<string, unknown>) => void;
+}
+
+async function submitPromptWithVerification(
+  page: Page,
+  editor: Locator,
+  options: SubmitPromptOptions
+): Promise<void> {
+  const { initialResponseCount, initialUserQueryCount, expectedPromptLength, log } = options;
+  const baseline: SubmissionBaseline = {
+    initialResponseCount,
+    initialUserQueryCount,
+    shrinkThreshold:
+      expectedPromptLength >= 100
+        ? 50
+        : Math.max(1, Math.floor(expectedPromptLength * 0.25)),
+  };
+
+  // Percobaan 1: Tunggu tombol kirim benar-benar aktif (aria-disabled !== 'true', timeout 6s), lalu klik
+  const activeBtn1 = await waitForActiveSendButton(page, SEND_BUTTON_READY_TIMEOUT_MS);
+  if (activeBtn1) {
+    log(
+      `[Percobaan 1/3] Mengklik tombol kirim Gemini Web (${activeBtn1.selector})...`,
+      'info',
+      { attempt: 1, selector: activeBtn1.selector }
+    );
+    await activeBtn1.button.click();
+    const check1 = await waitForSubmissionConfirmation(page, baseline, SUBMIT_VERIFY_WINDOW_MS);
+    if (check1.submitted) {
+      log(
+        `Prompt terverifikasi terkirim pada percobaan 1 (${check1.reason}, sisa editor=${check1.editorLength} kar).`,
+        'info',
+        { attempt: 1, reason: check1.reason, editorLength: check1.editorLength }
+      );
+      return;
+    }
+    log(
+      `[Percobaan 1/3] Prompt belum terdeteksi terkirim setelah klik (${activeBtn1.selector}), sisa editor=${check1.editorLength} kar. Lanjut ke percobaan 2...`,
+      'warn',
+      { attempt: 1, selector: activeBtn1.selector, editorLength: check1.editorLength }
+    );
+  } else {
+    log(
+      `[Percobaan 1/3] Tombol kirim aktif (aria-disabled!="true") belum ditemukan dalam ${Math.round(
+        SEND_BUTTON_READY_TIMEOUT_MS / 1000
+      )} detik. Lanjut ke percobaan 2...`,
+      'warn',
+      { attempt: 1 }
+    );
+  }
+
+  // Percobaan 2: Fokus ulang ke editor, picu event input, lalu klik ulang tombol kirim (atau fallback Enter)
+  const editor2 = (await findFirstVisibleLocator(page, EDITOR_SELECTORS)) ?? editor;
+  try {
+    await editor2.click({ timeout: 3_000 });
+  } catch {
+    // Ignore click error if editor is already focused or overlaid
+  }
+  await editor2
+    .evaluate((el) => {
+      const htmlEl = el as HTMLElement;
+      htmlEl.focus();
+      htmlEl.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+          inputType: 'insertText',
+        })
+      );
+      htmlEl.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    })
+    .catch(() => {
+      // Ignore transient detachment
+    });
+  await sleep(POST_INSERT_SETTLE_MS);
+
+  const activeBtn2 = await waitForActiveSendButton(page, 2_000);
+  if (activeBtn2) {
+    log(
+      `[Percobaan 2/3] Fokus ulang & event input dipicu; mengklik ulang tombol kirim (${activeBtn2.selector})...`,
+      'info',
+      { attempt: 2, selector: activeBtn2.selector }
+    );
+    await activeBtn2.button.click();
+  } else {
+    log(
+      '[Percobaan 2/3] Tombol kirim aktif tidak ditemukan setelah fokus ulang; mencoba fallback tekan Enter...',
+      'warn',
+      { attempt: 2, fallback: 'Enter' }
+    );
+    await editor2.focus().catch(() => {});
+    await editor2.press('Enter');
+  }
+
+  const check2 = await waitForSubmissionConfirmation(page, baseline, SUBMIT_VERIFY_WINDOW_MS);
+  if (check2.submitted) {
+    log(
+      `Prompt terverifikasi terkirim pada percobaan 2 (${check2.reason}, sisa editor=${check2.editorLength} kar).`,
+      'info',
+      { attempt: 2, reason: check2.reason, editorLength: check2.editorLength }
+    );
+    return;
+  }
+
+  log(
+    `[Percobaan 2/3] Prompt masih belum terkirim (sisa editor=${check2.editorLength} kar). Lanjut ke percobaan 3...`,
+    'warn',
+    { attempt: 2, editorLength: check2.editorLength }
+  );
+
+  // Percobaan 3: Fokus ke editor lalu tekan Enter (atau Control+Enter bila Enter hanya menambah baris baru)
+  const editor3 = (await findFirstVisibleLocator(page, EDITOR_SELECTORS)) ?? editor;
+  await editor3.click({ timeout: 3_000 }).catch(() => {});
+  await editor3.focus().catch(() => {});
+  log('[Percobaan 3/3] Fokus ke editor dan menekan Enter untuk mengirim prompt...', 'warn', {
+    attempt: 3,
+    key: 'Enter',
+  });
+  await editor3.press('Enter');
+
+  const check3Enter = await waitForSubmissionConfirmation(page, baseline, 1_200);
+  if (check3Enter.submitted) {
+    log(
+      `Prompt terverifikasi terkirim pada percobaan 3 via Enter (${check3Enter.reason}, sisa editor=${check3Enter.editorLength} kar).`,
+      'info',
+      { attempt: 3, key: 'Enter', reason: check3Enter.reason, editorLength: check3Enter.editorLength }
+    );
+    return;
+  }
+
+  log(
+    '[Percobaan 3/3] Enter belum mengirim prompt (kemungkinan hanya menambah baris baru); mencoba Control+Enter...',
+    'warn',
+    { attempt: 3, key: 'Control+Enter' }
+  );
+  await editor3.focus().catch(() => {});
+  await editor3.press('Control+Enter');
+
+  const check3CtrlEnter = await waitForSubmissionConfirmation(
+    page,
+    baseline,
+    SUBMIT_VERIFY_WINDOW_MS
+  );
+  if (check3CtrlEnter.submitted) {
+    log(
+      `Prompt terverifikasi terkirim pada percobaan 3 via Control+Enter (${check3CtrlEnter.reason}, sisa editor=${check3CtrlEnter.editorLength} kar).`,
+      'info',
+      {
+        attempt: 3,
+        key: 'Control+Enter',
+        reason: check3CtrlEnter.reason,
+        editorLength: check3CtrlEnter.editorLength,
+      }
+    );
+    return;
+  }
+
+  // Fail-Fast Diagnostik: pantau ~5 detik terakhir sebelum langsung lempar error informatif
+  const finalCheck = await waitForSubmissionConfirmation(
+    page,
+    baseline,
+    SUBMIT_FAIL_FAST_GRACE_MS
+  );
+  if (finalCheck.submitted) {
+    log(
+      `Prompt terverifikasi terkirim pada jendela pemantauan akhir (${finalCheck.reason}, sisa editor=${finalCheck.editorLength} kar).`,
+      'info',
+      { reason: finalCheck.reason, editorLength: finalCheck.editorLength }
+    );
+    return;
+  }
+
+  const buttonDiagnostics = await collectInputAreaButtonDiagnostics(page);
+  const diagSummary =
+    buttonDiagnostics.length > 0 ? buttonDiagnostics.join(' | ') : '(tidak ada tombol terlihat)';
+
+  log(
+    `Diagnostik gagal submit Gemini Web — sisa teks editor=${finalCheck.editorLength} kar, stopButton=${finalCheck.isStopVisible}, responseCount=${finalCheck.responseCount}, userQueryCount=${finalCheck.userQueryCount}. Tombol terlihat di sekitar input: [${diagSummary}]`,
+    'error',
+    {
+      editorLength: finalCheck.editorLength,
+      isStopVisible: finalCheck.isStopVisible,
+      responseCount: finalCheck.responseCount,
+      userQueryCount: finalCheck.userQueryCount,
+      visibleButtons: buttonDiagnostics,
+    }
+  );
+
+  throw new Error(
+    `Gagal mengirim prompt ke Gemini Web setelah 3 percobaan (teks masih tertinggal di editor: ${finalCheck.editorLength} karakter, stopButton=${finalCheck.isStopVisible}, responseCount=${finalCheck.responseCount}). Kemungkinan selector tombol kirim berubah atau tombol tetap nonaktif. Tombol terlihat di sekitar input: [${diagSummary}].`
+  );
 }
 
 async function waitForGeminiResponse(
@@ -610,14 +1145,20 @@ export async function runGeminiWebAnalysis(
         log('Sesi Gemini Web terverifikasi dan editor chat siap.', 'info');
 
         const initialSnapshot = await readResponseSnapshot(page);
+        const initialDomMetrics = await readDomSubmissionMetrics(page);
         log(
           `Memasukkan prompt (${promptResult.prompt.length} karakter) secara instan ke editor...`,
           'info'
         );
         await insertPromptInstantly(editor, promptResult.prompt);
 
-        log('Mengirim prompt ke Gemini Web...', 'info');
-        await clickSendButton(page, editor);
+        log('Mengirim prompt ke Gemini Web dengan verifikasi status terkirim...', 'info');
+        await submitPromptWithVerification(page, editor, {
+          initialResponseCount: initialSnapshot.responseCount,
+          initialUserQueryCount: initialDomMetrics.userQueryCount,
+          expectedPromptLength: promptResult.prompt.length,
+          log,
+        });
 
         log(
           `Menunggu respons Gemini Web selesai (stabil >= ${Math.round(

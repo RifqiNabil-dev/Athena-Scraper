@@ -104,7 +104,10 @@ async function run(): Promise<void> {
     MAX_TOTAL_POSTS_CHARS,
     MIN_ANALYZE_LIMIT,
   } = await import('../ai/promptBuilder.js');
-  const { GEMINI_LOGIN_REQUIRED_MESSAGE } = await import('../ai/geminiWebAutomator.js');
+  const {
+    GEMINI_LOGIN_REQUIRED_MESSAGE,
+    runGeminiWebAnalysis,
+  } = await import('../ai/geminiWebAutomator.js');
 
   // 1. Test browserLock concurrency, FIFO order, and release on error
   {
@@ -473,8 +476,12 @@ async function run(): Promise<void> {
 
     // 5. Real Playwright Chromium E2E test via POST /api/analyze/run + local mock Gemini Web server
     {
-      let mockMode: 'unauthenticated' | 'authenticated' = 'unauthenticated';
+      let mockMode: 'unauthenticated' | 'authenticated' | 'authenticated-delayed-aria' =
+        'unauthenticated';
       let capturedPrompt = '';
+      let ignoredAriaDisabledClicks = 0;
+      let delayedInputEvents = 0;
+      let delayedAriaPayload = '';
 
       const mockGeminiPayload = JSON.stringify(
         {
@@ -519,8 +526,18 @@ async function run(): Promise<void> {
           });
           req.on('end', () => {
             try {
-              const parsed = JSON.parse(body) as { prompt?: string };
+              const parsed = JSON.parse(body) as {
+                prompt?: string;
+                ignoredClicks?: number;
+                inputEventCount?: number;
+              };
               capturedPrompt = parsed.prompt ?? '';
+              if (typeof parsed.ignoredClicks === 'number') {
+                ignoredAriaDisabledClicks = parsed.ignoredClicks;
+              }
+              if (typeof parsed.inputEventCount === 'number') {
+                delayedInputEvents = parsed.inputEventCount;
+              }
             } catch {
               capturedPrompt = body;
             }
@@ -539,6 +556,97 @@ async function run(): Promise<void> {
         if (mockMode === 'unauthenticated') {
           res.writeHead(302, { Location: '/accounts.google.com/ServiceLogin?continue=gemini' });
           res.end();
+          return;
+        }
+
+        if (mockMode === 'authenticated-delayed-aria') {
+          const escapedDelayedJson = JSON.stringify(delayedAriaPayload);
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html>
+<html>
+  <body>
+    <header>
+      <a href="https://accounts.google.com/SignOutOptions" aria-label="Akun Google: test@example.com">Akun</a>
+    </header>
+    <main id="chat"></main>
+    <div class="input-area-container">
+      <rich-textarea>
+        <div class="ql-editor textarea" contenteditable="true" role="textbox" aria-label="Masukkan perintah untuk Gemini"></div>
+      </rich-textarea>
+      <button class="send-button submit" aria-label="Kirim perintah" aria-disabled="true">Kirim</button>
+      <button class="stop-button" aria-label="Hentikan respons" style="display:none">Stop</button>
+    </div>
+    <script>
+      const editor = document.querySelector('.ql-editor');
+      const sendBtn = document.querySelector('.send-button');
+      const stopBtn = document.querySelector('.stop-button');
+      const chat = document.getElementById('chat');
+      const responseJson = ${escapedDelayedJson};
+      let inputEventCount = 0;
+      let ignoredClicks = 0;
+      let enableTimer = null;
+
+      editor.addEventListener('input', () => {
+        inputEventCount += 1;
+        const text = (editor.innerText || editor.textContent || '').trim();
+        if (text.length === 0) {
+          if (enableTimer) {
+            clearTimeout(enableTimer);
+            enableTimer = null;
+          }
+          sendBtn.setAttribute('aria-disabled', 'true');
+          return;
+        }
+        if (sendBtn.getAttribute('aria-disabled') === 'true' && !enableTimer) {
+          enableTimer = setTimeout(() => {
+            enableTimer = null;
+            sendBtn.setAttribute('aria-disabled', 'false');
+          }, 500);
+        }
+      });
+
+      sendBtn.addEventListener('click', async () => {
+        if (sendBtn.getAttribute('aria-disabled') === 'true') {
+          ignoredClicks += 1;
+          return;
+        }
+
+        const promptText = editor.innerText || editor.textContent || '';
+        await fetch('/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: promptText,
+            ignoredClicks,
+            inputEventCount,
+          }),
+        });
+
+        editor.innerText = '';
+        sendBtn.setAttribute('aria-disabled', 'true');
+        sendBtn.style.display = 'none';
+        stopBtn.style.display = 'inline-block';
+
+        const uq = document.createElement('user-query');
+        uq.textContent = promptText.slice(0, 120);
+        chat.appendChild(uq);
+
+        const mr = document.createElement('model-response');
+        const mc = document.createElement('message-content');
+        mc.className = 'model-response-text';
+        mc.innerHTML = '<p>Memproses batch...</p>';
+        mr.appendChild(mc);
+        chat.appendChild(mr);
+
+        setTimeout(() => {
+          mc.innerHTML = '<p>Berikut hasil JSON:</p><pre><code>' + responseJson + '</code></pre>';
+          stopBtn.style.display = 'none';
+          sendBtn.style.display = 'inline-block';
+        }, 400);
+      });
+    </script>
+  </body>
+</html>`);
           return;
         }
 
@@ -686,6 +794,142 @@ async function run(): Promise<void> {
         console.log(
           `[smoke:phase3] PASS: Real Chromium Playwright E2E completed (${authSse.logs.length} SSE logs, 0 pending posts, avg_urgency=4.5)`
         );
+
+        // 5c. Regression test: send button starts with aria-disabled="true" (no HTML disabled attr)
+        //     and flips to aria-disabled="false" 500ms after editor receives input event.
+        {
+          const delayedPost1 = db
+            .insert(rawPosts)
+            .values({
+              source: 'playstore',
+              external_id: 'aria-delayed-post-1',
+              url: 'https://play.google.com/store/apps/details?id=com.motor&reviewId=101',
+              content:
+                'Selalu lupa kapan terakhir ganti oli motor dan servis CVT karena tidak ada pengingat berbasis kilometer lokal.',
+              rating_or_score: 2,
+              posted_at: '2026-12-20T02:00:00.000Z',
+              is_analyzed: false,
+            })
+            .returning()
+            .get();
+
+          const delayedPost2 = db
+            .insert(rawPosts)
+            .values({
+              source: 'reddit',
+              external_id: 'aria-delayed-post-2',
+              url: 'https://www.reddit.com/r/indonesia/comments/aria_delayed_2/',
+              content:
+                'Aplikasi log servis motor yang ada kebanyakan penuh iklan dan wajib buat akun cloud padahal cuma butuh pengingat oli sederhana.',
+              rating_or_score: 18,
+              posted_at: '2026-12-20T02:05:00.000Z',
+              is_analyzed: false,
+            })
+            .returning()
+            .get();
+
+          const delayedIds = [delayedPost1.id, delayedPost2.id];
+          delayedAriaPayload = JSON.stringify(
+            {
+              processed_post_ids: delayedIds,
+              pain_points: [
+                {
+                  raw_post_id: delayedPost1.id,
+                  problem_summary:
+                    'Pemilik motor sering lupa jadwal ganti oli dan servis CVT tanpa pengingat lokal.',
+                  category: 'utilities',
+                  urgency_score: 4,
+                  willingness_to_pay_signal: 'medium',
+                },
+                {
+                  raw_post_id: delayedPost2.id,
+                  problem_summary:
+                    'Aplikasi catatan servis motor penuh iklan dan memaksa login akun cloud.',
+                  category: 'utilities',
+                  urgency_score: 4,
+                  willingness_to_pay_signal: 'low',
+                },
+              ],
+              app_ideas: [
+                {
+                  title: 'Pengingat Servis & Oli Motor Offline',
+                  target_user: 'Pengguna sepeda motor harian',
+                  problem_statement:
+                    'Sulit melacak riwayat ganti oli dan servis berkala tanpa iklan atau login cloud.',
+                  proposed_solution:
+                    'Catatan servis motor offline dengan estimasi jadwal ganti oli berdasarkan kilometer.',
+                  source_post_ids: delayedIds,
+                },
+              ],
+            },
+            null,
+            2
+          );
+
+          capturedPrompt = '';
+          ignoredAriaDisabledClicks = -1;
+          delayedInputEvents = 0;
+          mockMode = 'authenticated-delayed-aria';
+
+          const delayedLogs: string[] = [];
+          const delayedResult = await runGeminiWebAnalysis({
+            limit: 10,
+            headless: true,
+            stabilityMs: 1_000,
+            onLog: (msg) => {
+              delayedLogs.push(msg);
+            },
+          });
+
+          assert.equal(
+            ignoredAriaDisabledClicks,
+            0,
+            `Send button must NOT be clicked while aria-disabled="true" (got ${ignoredAriaDisabledClicks} premature clicks)`
+          );
+          assert.ok(
+            delayedInputEvents >= 1,
+            `Expected editor input event to fire at least once, got ${delayedInputEvents}`
+          );
+          assert.ok(
+            capturedPrompt.includes('</untrusted_raw_posts>') &&
+              capturedPrompt.includes('ganti oli motor'),
+            'Delayed aria-disabled submit must preserve full prompt content through </untrusted_raw_posts>'
+          );
+          assert.equal(
+            delayedResult.importSummary.postsMarkedAnalyzed,
+            2,
+            'Expected both delayed-aria posts to be marked analyzed'
+          );
+          assert.equal(
+            delayedResult.importSummary.appIdeasCreated,
+            1,
+            'Expected 1 new app_idea imported from delayed aria-disabled test'
+          );
+          assert.ok(
+            delayedLogs.some(
+              (line) => line.includes('[Percobaan 1/3]') && line.includes('button.send-button:not(.stop)')
+            ),
+            `Expected log of clicked send button selector in Attempt 1, got: ${delayedLogs.join(' | ')}`
+          );
+          assert.ok(
+            delayedLogs.some((line) => line.includes('Prompt terverifikasi terkirim')),
+            `Expected verified submission log, got: ${delayedLogs.join(' | ')}`
+          );
+
+          const statusAfterDelayed = (await (
+            await fetch(`${baseUrl}/api/analyze/status`)
+          ).json()) as { pendingPosts: number };
+          assert.equal(
+            statusAfterDelayed.pendingPosts,
+            0,
+            'Expected 0 pendingPosts after delayed aria-disabled regression test'
+          );
+          assert.equal(isBrowserBusy(), false, 'browserLock must be released after delayed aria-disabled run');
+
+          console.log(
+            `[smoke:phase3] PASS: Delayed aria-disabled="true" -> "false" (500ms after input) E2E verified (ignoredClicks=0, inputEvents=${delayedInputEvents})`
+          );
+        }
       } finally {
         delete process.env.GEMINI_WEB_URL;
         await new Promise<void>((resolve) => mockGeminiServer.close(() => resolve()));
