@@ -126,7 +126,10 @@ export default function App() {
             </div>
           ) : (
             <div role="tabpanel" aria-labelledby="neo-tab-posts">
-              <RawPostsTab refreshSignal={postsRefreshSignal} />
+              <RawPostsTab
+                refreshSignal={postsRefreshSignal}
+                onPostsMutated={() => void refreshDashboard(false)}
+              />
             </div>
           )}
         </main>

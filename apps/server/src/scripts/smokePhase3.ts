@@ -106,6 +106,7 @@ async function run(): Promise<void> {
   } = await import('../ai/promptBuilder.js');
   const {
     detectGeminiRefusalResponse,
+    formatBatchPostIds,
     GEMINI_LOGIN_REQUIRED_MESSAGE,
     GeminiNotLoggedInError,
     GeminiRefusalError,
@@ -404,8 +405,23 @@ async function run(): Promise<void> {
     assert.equal(partialJsonCheck.isRefusal, false, 'Truncated/partial JSON must not be flagged as refusal');
     assert.equal(partialJsonCheck.reason, null);
 
+    // Unit tests for formatBatchPostIds & GeminiRefusalError default postIds
+    assert.equal(formatBatchPostIds([]), '');
+    assert.equal(formatBatchPostIds([451, 452, 453]), '#451, #452, #453');
+    const thirtyIds = Array.from({ length: 30 }, (_, idx) => 101 + idx);
+    const formattedThirty = formatBatchPostIds(thirtyIds);
+    assert.ok(
+      formattedThirty.startsWith('#101, #102, ') &&
+        formattedThirty.includes('#115') &&
+        !formattedThirty.includes('#116,') &&
+        formattedThirty.includes('(+15 lainnya, #101–#130)'),
+      `Unexpected formatBatchPostIds(>25) output: "${formattedThirty}"`
+    );
+    const legacyRefusalErr = new GeminiRefusalError('legacy msg');
+    assert.deepEqual(legacyRefusalErr.postIds, [], 'GeminiRefusalError.postIds must default to []');
+
     console.log(
-      '[smoke:phase3] PASS: isTransientNetworkError, withNetworkRetry & detectGeminiRefusalResponse unit tests verified'
+      '[smoke:phase3] PASS: isTransientNetworkError, withNetworkRetry, detectGeminiRefusalResponse & formatBatchPostIds unit tests verified'
     );
   }
 
@@ -1762,6 +1778,16 @@ async function run(): Promise<void> {
               `Expected GeminiRefusalError, got: ${String(caughtErr)}`
             );
             assert.equal(caughtErr.reason, 'explicit-ai-refusal');
+            assert.deepEqual(
+              caughtErr.postIds,
+              [refusalPost1.id, refusalPost2.id],
+              `Expected GeminiRefusalError.postIds to match refused batch, got: ${JSON.stringify(caughtErr.postIds)}`
+            );
+            const expectedBatchTag = `ID batch: [#${refusalPost1.id}, #${refusalPost2.id}]`;
+            assert.ok(
+              caughtErr.message.includes(expectedBatchTag),
+              `Expected "${expectedBatchTag}" in GeminiRefusalError.message, got: "${caughtErr.message}"`
+            );
             assert.ok(
               caughtErr.responsePreview.includes('Maaf, saya hanya model AI biasa'),
               `Expected refusal preview in GeminiRefusalError, got: "${caughtErr.responsePreview}"`
@@ -1777,17 +1803,22 @@ async function run(): Promise<void> {
             );
 
             const globalRecentLogs = getGlobalLogs(25);
-            const hasRefusalErrorSse = globalRecentLogs.some(
+            const refusalSseEntry = globalRecentLogs.find(
               (entry) =>
                 entry.level === 'error' &&
                 entry.message.includes('Maaf, saya hanya model AI biasa') &&
+                entry.message.includes(expectedBatchTag) &&
                 entry.message.includes('batchSize') &&
                 entry.message.includes('Mode Fallback Manual')
             );
-            assert.equal(
-              hasRefusalErrorSse,
-              true,
-              'Expected error-level SSE log with refusal preview & concrete suggestions'
+            assert.ok(
+              refusalSseEntry,
+              `Expected error-level SSE log with refusal preview, "${expectedBatchTag}" & concrete suggestions`
+            );
+            assert.deepEqual(
+              refusalSseEntry.meta?.postIds,
+              [refusalPost1.id, refusalPost2.id],
+              `Expected SSE refusal log meta.postIds to include refused batch IDs`
             );
 
             const pendingCheckRows = sqlite

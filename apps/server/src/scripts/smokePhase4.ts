@@ -370,7 +370,7 @@ async function run(): Promise<void> {
       'Expected all 5 seeded posts to show Analyzed badge after import'
     );
 
-    // Search via GET /api/posts?search=garansi
+    // Search via GET /api/posts?search=warranty
     await page.getByLabel('Cari Raw Posts').fill('warranty');
     await page.waitForTimeout(450);
     await page
@@ -383,6 +383,180 @@ async function run(): Promise<void> {
       'Expected exactly 1 row matching search "warranty"'
     );
     console.log('[smoke:phase4] PASS: Raw Posts table, Analyzed/Pending badges & server-side search verified');
+
+    // 4b. Verify API: GET /api/posts?search=%23<id>, PATCH /api/posts/:id, DELETE /api/posts/:id (incl. orphan cleanup & 404)
+    {
+      const apiTestPost = db
+        .insert(rawPosts)
+        .values({
+          source: 'playstore',
+          external_id: 'ps-p4-api-action-1',
+          url: 'https://play.google.com/store/apps/details?id=com.test&reviewId=901',
+          content: 'Komentar uji API untuk cari by ID, toggle analyzed, dan hapus bersih.',
+          rating_or_score: 1,
+          posted_at: '2026-12-31T01:00:00.000Z',
+          is_analyzed: false,
+        })
+        .returning()
+        .get();
+
+      db.insert(painPoints)
+        .values({
+          raw_post_id: apiTestPost.id,
+          problem_summary: 'Pain point sementara untuk verifikasi cascade delete.',
+          category: 'utilities',
+          urgency_score: 3,
+          willingness_to_pay_signal: 'low',
+        })
+        .run();
+
+      const tempIdea = db
+        .insert(appIdeas)
+        .values({
+          title: 'Ide Sementara Uji Hapus Post',
+          target_user: 'Penguji QA',
+          problem_statement: 'Uji pembersihan source_post_ids_json saat raw_post dihapus.',
+          proposed_solution: 'Hapus ID yatim dan sinkronkan evidence_count.',
+          evidence_count: 2,
+          avg_urgency: 3,
+          source_post_ids_json: JSON.stringify([post3.id, apiTestPost.id]),
+          status: 'new',
+        })
+        .returning()
+        .get();
+
+      // GET /api/posts?search=%23<id>
+      const searchHashRes = await fetch(
+        `${baseUrl}/api/posts?search=${encodeURIComponent(`#${apiTestPost.id}`)}`
+      );
+      assert.equal(searchHashRes.status, 200, 'Expected 200 on GET /api/posts?search=%23<id>');
+      const searchHashBody = (await searchHashRes.json()) as {
+        data: Array<{ id: number }>;
+        total: number;
+      };
+      assert.ok(
+        searchHashBody.data.some((row) => row.id === apiTestPost.id),
+        `Expected GET /api/posts?search=%23${apiTestPost.id} to match post #${apiTestPost.id}`
+      );
+
+      // PATCH /api/posts/:id -> true, then back to false
+      const patchTrueRes = await fetch(`${baseUrl}/api/posts/${apiTestPost.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_analyzed: true }),
+      });
+      assert.equal(patchTrueRes.status, 200, 'Expected 200 on PATCH /api/posts/:id (true)');
+      const patchTrueBody = (await patchTrueRes.json()) as {
+        data: { id: number; is_analyzed: boolean };
+      };
+      assert.equal(patchTrueBody.data.is_analyzed, true);
+
+      const patchFalseRes = await fetch(`${baseUrl}/api/posts/${apiTestPost.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_analyzed: false }),
+      });
+      assert.equal(patchFalseRes.status, 200, 'Expected 200 on PATCH /api/posts/:id (false)');
+      const patchFalseBody = (await patchFalseRes.json()) as {
+        data: { id: number; is_analyzed: boolean };
+      };
+      assert.equal(patchFalseBody.data.is_analyzed, false);
+
+      const patch404Res = await fetch(`${baseUrl}/api/posts/999999`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_analyzed: true }),
+      });
+      assert.equal(patch404Res.status, 404, 'Expected 404 on PATCH /api/posts/999999');
+
+      // DELETE /api/posts/:id -> cleans up pain_points cascade & app_ideas.source_post_ids_json
+      const deleteRes = await fetch(`${baseUrl}/api/posts/${apiTestPost.id}`, {
+        method: 'DELETE',
+      });
+      assert.equal(deleteRes.status, 200, 'Expected 200 on DELETE /api/posts/:id');
+      const deleteBody = (await deleteRes.json()) as { deleted: boolean; id: number };
+      assert.deepEqual(deleteBody, { deleted: true, id: apiTestPost.id });
+
+      const remainingPps = sqlite
+        .prepare('SELECT COUNT(*) AS cnt FROM pain_points WHERE raw_post_id = ?')
+        .get(apiTestPost.id) as { cnt: number };
+      assert.equal(remainingPps.cnt, 0, 'Expected pain_points to cascade delete with raw_post');
+
+      const updatedTempIdea = sqlite
+        .prepare('SELECT source_post_ids_json, evidence_count FROM app_ideas WHERE id = ?')
+        .get(tempIdea.id) as { source_post_ids_json: string; evidence_count: number };
+      assert.deepEqual(
+        JSON.parse(updatedTempIdea.source_post_ids_json),
+        [post3.id],
+        'Expected deleted post ID to be cleaned from app_ideas.source_post_ids_json'
+      );
+      assert.equal(
+        updatedTempIdea.evidence_count,
+        1,
+        'Expected app_ideas.evidence_count to be updated after post deletion'
+      );
+
+      sqlite.prepare('DELETE FROM app_ideas WHERE id = ?').run(tempIdea.id);
+
+      const delete404Res = await fetch(`${baseUrl}/api/posts/999999`, {
+        method: 'DELETE',
+      });
+      assert.equal(delete404Res.status, 404, 'Expected 404 on DELETE /api/posts/999999');
+      console.log(
+        '[smoke:phase4] PASS: API GET /api/posts?search=#id, PATCH /api/posts/:id, DELETE /api/posts/:id (+ orphan cleanup & 404) verified'
+      );
+    }
+
+    // 4c. Verify E2E UI actions in Raw Posts tab: search by #ID, Skip -> Analyzed/Antrekan, 2-click inline Hapus -> Yakin?
+    {
+      const uiActionPost = db
+        .insert(rawPosts)
+        .values({
+          source: 'reddit',
+          external_id: 't3_p4_ui_action_1',
+          url: 'https://www.reddit.com/r/indonesia/comments/p4_ui_action_1/',
+          content: 'Komentar pending pemicu safety filter yang akan di-skip lalu dihapus dari UI.',
+          rating_or_score: 7,
+          posted_at: '2026-12-31T02:00:00.000Z',
+          is_analyzed: false,
+        })
+        .returning()
+        .get();
+
+      await page.getByLabel('Cari Raw Posts').fill(`#${uiActionPost.id}`);
+      await page.waitForTimeout(450);
+
+      const targetRow = postsRegion
+        .locator('tbody tr')
+        .filter({ hasText: `#${uiActionPost.id}` });
+      await targetRow.waitFor({ state: 'visible' });
+      await targetRow.getByText('Pending', { exact: true }).waitFor({ state: 'visible' });
+
+      // Click Skip -> status becomes Analyzed & button becomes Antrekan
+      await targetRow.getByRole('button', { name: `Skip post #${uiActionPost.id}` }).click();
+      await targetRow.getByText('Analyzed', { exact: true }).waitFor({ state: 'visible' });
+      await targetRow
+        .getByRole('button', { name: `Antrekan ulang post #${uiActionPost.id}` })
+        .waitFor({ state: 'visible' });
+
+      // 2-click inline Delete: Hapus -> Batal (stays) -> Hapus -> Yakin? (deleted)
+      await targetRow.getByRole('button', { name: `Hapus post #${uiActionPost.id}` }).click();
+      await targetRow.getByRole('button', { name: 'Yakin?', exact: true }).waitFor({ state: 'visible' });
+      await targetRow.getByRole('button', { name: 'Batal', exact: true }).click();
+      await targetRow.getByRole('button', { name: `Hapus post #${uiActionPost.id}` }).waitFor({ state: 'visible' });
+
+      await targetRow.getByRole('button', { name: `Hapus post #${uiActionPost.id}` }).click();
+      await targetRow.getByRole('button', { name: 'Yakin?', exact: true }).click();
+      await postsRegion.getByText('Tidak ada raw_posts ditemukan').waitFor({ state: 'visible' });
+
+      const deletedRowCheck = sqlite
+        .prepare('SELECT id FROM raw_posts WHERE id = ?')
+        .get(uiActionPost.id);
+      assert.equal(deletedRowCheck, undefined, 'Expected deleted UI post to be removed from SQLite');
+      console.log(
+        '[smoke:phase4] PASS: Raw Posts UI #ID search, Skip -> Analyzed/Antrekan & 2-click inline Hapus -> Yakin? verified'
+      );
+    }
 
     // 5. Assert zero browser console & page errors
     assert.deepEqual(consoleErrors, [], `Unexpected browser console errors: ${consoleErrors.join(' | ')}`);

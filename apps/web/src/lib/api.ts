@@ -463,6 +463,22 @@ export function fetchPosts(params?: {
   );
 }
 
+export function updateRawPostAnalyzed(
+  id: number,
+  is_analyzed: boolean
+): Promise<{ data: RawPostItem }> {
+  return requestJson<{ data: RawPostItem }>(`/api/posts/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ is_analyzed }),
+  });
+}
+
+export function deleteRawPost(id: number): Promise<{ deleted: boolean; id: number }> {
+  return requestJson<{ deleted: boolean; id: number }>(`/api/posts/${id}`, {
+    method: 'DELETE',
+  });
+}
+
 export function runScrapeJob(
   payload: RunJobPayload
 ): Promise<{ jobId: number; status: string; data: ScrapeJobItem }> {

@@ -94,17 +94,39 @@ export class GeminiNotLoggedInError extends Error {
 export class GeminiRefusalError extends Error {
   public readonly responsePreview: string;
   public readonly reason: string;
+  public readonly postIds: number[];
 
   constructor(
     message: string,
     responsePreview = '',
-    reason = 'explicit-ai-refusal'
+    reason = 'explicit-ai-refusal',
+    postIds: number[] = []
   ) {
     super(message);
     this.name = 'GeminiRefusalError';
     this.responsePreview = responsePreview;
     this.reason = reason;
+    this.postIds = [...postIds];
   }
+}
+
+export function formatBatchPostIds(postIds: number[]): string {
+  if (postIds.length === 0) return '';
+  if (postIds.length <= 25) {
+    return postIds.map((id) => `#${id}`).join(', ');
+  }
+  const preview = postIds
+    .slice(0, 15)
+    .map((id) => `#${id}`)
+    .join(', ');
+  const remaining = postIds.length - 15;
+  let minId = postIds[0];
+  let maxId = postIds[0];
+  for (let i = 1; i < postIds.length; i += 1) {
+    if (postIds[i] < minId) minId = postIds[i];
+    if (postIds[i] > maxId) maxId = postIds[i];
+  }
+  return `${preview}, ... (+${remaining} lainnya, #${minId}–#${maxId})`;
 }
 
 export interface GeminiRefusalDetection {
@@ -1517,18 +1539,25 @@ export async function runGeminiWebAnalysis(
         const refusalDetection = detectGeminiRefusalResponse(rawResponseText);
         if (refusalDetection.isRefusal) {
           const refusalReason = refusalDetection.reason ?? 'explicit-ai-refusal';
+          const formattedBatchIds = formatBatchPostIds(promptResult.postIds);
           const refusalMsg = `Gemini Web menolak atau membalas teks non-JSON (${rawResponseText.length.toLocaleString(
             'id-ID'
-          )} karakter, reason=${refusalReason}): "${refusalDetection.preview}". Saran: turunkan batchSize ke 15–20, cek komentar pending di tab Raw Posts, atau gunakan Mode Fallback Manual / High Thinking.`;
+          )} karakter, reason=${refusalReason}): "${refusalDetection.preview}". ID batch: [${formattedBatchIds}]. Saran: turunkan batchSize ke 15–20, cek komentar pending di tab Raw Posts, atau gunakan Mode Fallback Manual / High Thinking.`;
           log(refusalMsg, 'error', {
             code: 'GEMINI_REFUSAL',
             reason: refusalReason,
             responseLength: rawResponseText.length,
             responsePreview: refusalDetection.preview,
             postCount: promptResult.postCount,
+            postIds: promptResult.postIds,
             promptLength: promptResult.prompt.length,
           });
-          throw new GeminiRefusalError(refusalMsg, refusalDetection.preview, refusalReason);
+          throw new GeminiRefusalError(
+            refusalMsg,
+            refusalDetection.preview,
+            refusalReason,
+            promptResult.postIds
+          );
         }
 
         log('Mengekstrak, memvalidasi (Zod), dan mengimpor hasil JSON ke SQLite...', 'info');
@@ -1544,6 +1573,7 @@ export async function runGeminiWebAnalysis(
                 code: importErr.code,
                 responseLength: rawResponseText.length,
                 postCount: promptResult.postCount,
+                postIds: promptResult.postIds,
                 promptLength: promptResult.prompt.length,
               }
             );

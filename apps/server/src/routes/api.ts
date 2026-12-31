@@ -1,5 +1,5 @@
 import { Router, type Response } from 'express';
-import { and, count, desc, eq, inArray, sql, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, inArray, or, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import { env } from '../config/env.js';
 import {
@@ -207,6 +207,14 @@ const postsQuerySchema = z.object({
     .transform((v) => v === 'true' || v === '1')
     .optional(),
   search: z.string().trim().max(200).optional(),
+});
+
+const postIdParamSchema = z.object({
+  id: z.coerce.number().int().positive(),
+});
+
+const updatePostAnalyzedSchema = z.object({
+  is_analyzed: z.boolean(),
 });
 
 function parseSourcePostIds(rawJson: string): number[] {
@@ -835,9 +843,17 @@ apiRouter.get('/posts', (req, res, next) => {
     if (search) {
       const escaped = search.replace(/[\\%_]/g, '\\$&');
       const pattern = `%${escaped}%`;
-      conditions.push(
-        sql`(${rawPosts.content} LIKE ${pattern} ESCAPE '\\' OR ${rawPosts.external_id} LIKE ${pattern} ESCAPE '\\' OR ${rawPosts.url} LIKE ${pattern} ESCAPE '\\')`
-      );
+      const likeCondition = sql`(${rawPosts.content} LIKE ${pattern} ESCAPE '\\' OR ${rawPosts.external_id} LIKE ${pattern} ESCAPE '\\' OR ${rawPosts.url} LIKE ${pattern} ESCAPE '\\')`;
+      const idMatch = search.match(/^#?(\d+)$/);
+      const parsedId = idMatch ? Number(idMatch[1]) : null;
+      if (parsedId !== null && Number.isSafeInteger(parsedId) && parsedId > 0) {
+        const combined = or(eq(rawPosts.id, parsedId), likeCondition);
+        if (combined) {
+          conditions.push(combined);
+        }
+      } else {
+        conditions.push(likeCondition);
+      }
     }
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
@@ -856,6 +872,88 @@ apiRouter.get('/posts', (req, res, next) => {
       data,
       total: totalRow?.value ?? 0,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+apiRouter.patch('/posts/:id', (req, res, next) => {
+  try {
+    const parsedParams = postIdParamSchema.safeParse(req.params);
+    if (!parsedParams.success) {
+      res.status(400).json({ error: 'Invalid post ID', details: parsedParams.error.flatten() });
+      return;
+    }
+
+    const parsedBody = updatePostAnalyzedSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Invalid request body', details: parsedBody.error.flatten() });
+      return;
+    }
+
+    const { id } = parsedParams.data;
+    const { is_analyzed } = parsedBody.data;
+
+    const updated = db
+      .update(rawPosts)
+      .set({ is_analyzed })
+      .where(eq(rawPosts.id, id))
+      .returning()
+      .get();
+
+    if (!updated) {
+      res.status(404).json({ error: 'Raw post not found' });
+      return;
+    }
+
+    res.status(200).json({ data: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+apiRouter.delete('/posts/:id', (req, res, next) => {
+  try {
+    const parsedParams = postIdParamSchema.safeParse(req.params);
+    if (!parsedParams.success) {
+      res.status(400).json({ error: 'Invalid post ID', details: parsedParams.error.flatten() });
+      return;
+    }
+
+    const { id } = parsedParams.data;
+
+    const deleted = sqlite.transaction(() => {
+      const existing = db.select().from(rawPosts).where(eq(rawPosts.id, id)).get();
+      if (!existing) {
+        return false;
+      }
+
+      db.delete(rawPosts).where(eq(rawPosts.id, id)).run();
+
+      const allIdeas = db.select().from(appIdeas).all();
+      for (const idea of allIdeas) {
+        const currentIds = parseSourcePostIds(idea.source_post_ids_json);
+        if (!currentIds.includes(id)) continue;
+
+        const nextIds = currentIds.filter((postId) => postId !== id);
+        db.update(appIdeas)
+          .set({
+            source_post_ids_json: JSON.stringify(nextIds),
+            evidence_count: nextIds.length,
+          })
+          .where(eq(appIdeas.id, idea.id))
+          .run();
+      }
+
+      return true;
+    })();
+
+    if (!deleted) {
+      res.status(404).json({ error: 'Raw post not found' });
+      return;
+    }
+
+    res.status(200).json({ deleted: true, id });
   } catch (err) {
     next(err);
   }

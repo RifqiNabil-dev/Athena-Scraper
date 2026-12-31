@@ -312,7 +312,7 @@ async function run(): Promise<void> {
             art.innerHTML = '<div><a href="/x_dig_' + n + '"><span lang="id">@x_dig_' + n + '</span></a><a href="/x_dig_' + n + '/status/' + id + '"><time datetime="2026-12-18T02:00:00.000Z">1d</time></a></div><div lang="id">Keluhan X Lama #' + n + ': Masih duplikat di ronde scroll 1.</div>';
             feed.appendChild(art);
           }
-        } else if (wave === 1 && window.scrollY > 1200) {
+        } else if (wave === 1 && window.scrollY > 1900) {
           wave = 2;
           for (let n = 16; n <= 19; n += 1) {
             const art = document.createElement('article');
