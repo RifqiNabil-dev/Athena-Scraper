@@ -1211,12 +1211,41 @@ async function run(): Promise<void> {
           'Expected "Berhenti Cepat Saat Duplikat" toggle to be enabled when Play Store sort=newest'
         );
 
-        // Switch to Reddit and verify optional Reddit session status card
+        // Switch to Reddit and verify optional Reddit session status card + Headless Playwright toggle
         await page.getByRole('button', { name: 'Reddit (.json)', exact: true }).click();
         const redditCard = page.getByTestId('social-status-reddit');
         await redditCard.getByText('Sesi Reddit (Opsional, untuk atasi 403/VPN)').waitFor({ state: 'visible' });
         await redditCard.getByText('Belum Login').waitFor({ state: 'visible' });
         await redditCard.getByRole('button', { name: 'Copy' }).waitFor({ state: 'visible' });
+
+        const redditHeadlessToggle = page.locator('#reddit-headless');
+        const redditHeadlessLabel = page.locator('label[for="reddit-headless"]');
+        await redditHeadlessLabel.waitFor({ state: 'visible' });
+        assert.equal(
+          await redditHeadlessToggle.isChecked(),
+          true,
+          'Expected #reddit-headless toggle to be checked by default'
+        );
+        await page
+          .getByText('Background (saat fallback browser aktif)')
+          .waitFor({ state: 'visible' });
+
+        await redditHeadlessLabel.click();
+        assert.equal(
+          await redditHeadlessToggle.isChecked(),
+          false,
+          'Expected #reddit-headless toggle to switch to non-headless after click'
+        );
+        await page
+          .getByText('Tampilkan browser (saat fallback browser aktif)')
+          .waitFor({ state: 'visible' });
+
+        await redditHeadlessLabel.click();
+        assert.equal(
+          await redditHeadlessToggle.isChecked(),
+          true,
+          'Expected #reddit-headless toggle to switch back to headless after second click'
+        );
 
         // Switch to Raw Posts and filter by Threads and X
         await page.getByRole('tab', { name: /Raw Posts/ }).click();

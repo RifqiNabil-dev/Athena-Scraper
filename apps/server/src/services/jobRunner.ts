@@ -393,6 +393,7 @@ async function runJobInBackground(
         sort: input.sort,
         timeFilter: input.timeFilter,
         maxItems: input.maxItems,
+        headless: input.headless,
         userAgent: input.userAgent,
         ...dedupeOptions,
         onLog,

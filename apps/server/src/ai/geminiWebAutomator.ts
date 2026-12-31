@@ -91,6 +91,73 @@ export class GeminiNotLoggedInError extends Error {
   }
 }
 
+export class GeminiRefusalError extends Error {
+  public readonly responsePreview: string;
+  public readonly reason: string;
+
+  constructor(
+    message: string,
+    responsePreview = '',
+    reason = 'explicit-ai-refusal'
+  ) {
+    super(message);
+    this.name = 'GeminiRefusalError';
+    this.responsePreview = responsePreview;
+    this.reason = reason;
+  }
+}
+
+export interface GeminiRefusalDetection {
+  isRefusal: boolean;
+  preview: string;
+  reason: string | null;
+}
+
+const EXPLICIT_AI_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /maaf,?\s*saya\s+hanya\s+model\s+ai/i,
+  /saya\s+hanya(?:lah)?\s+model\s+(?:ai|bahasa)/i,
+  /sebagai\s+model\s+(?:ai|bahasa)/i,
+  /tidak\s+(?:dapat|bisa)\s+membantu(?:\s+dengan\s+permintaan)?/i,
+  /tidak\s+(?:dapat|bisa)\s+(?:memenuhi|memproses)\s+permintaan/i,
+  /tidak\s+(?:dapat|bisa)\s+mengakses/i,
+  /i(?:'m|’m|\s+am)\s+(?:just|only)\s+a\s+(?:large\s+)?language\s+model/i,
+  /\bas\s+an\s+ai\b/i,
+  /\b(?:can't|can’t|cannot)\s+help\s+with\s+(?:that|this)\b/i,
+  /\b(?:can't|can’t|cannot)\s+assist\s+with\b/i,
+  /\bunable\s+to\s+(?:help|assist)\s+with\b/i,
+];
+
+export function detectGeminiRefusalResponse(rawText: string): GeminiRefusalDetection {
+  const trimmed = (rawText ?? '').trim();
+  const collapsed = trimmed.replace(/\s+/g, ' ').trim();
+  const preview =
+    collapsed.length <= 220 ? collapsed : `${collapsed.slice(0, 217).trimEnd()}...`;
+
+  if (!trimmed) {
+    return { isRefusal: false, preview: '', reason: null };
+  }
+
+  if (trimmed.includes('{') && trimmed.includes('"processed_post_ids"')) {
+    return { isRefusal: false, preview, reason: null };
+  }
+
+  if (trimmed.includes('{')) {
+    return { isRefusal: false, preview, reason: null };
+  }
+
+  for (const pattern of EXPLICIT_AI_REFUSAL_PATTERNS) {
+    if (pattern.test(trimmed)) {
+      return { isRefusal: true, preview, reason: 'explicit-ai-refusal' };
+    }
+  }
+
+  if (trimmed.length > 0 && trimmed.length <= 450 && !/```json/i.test(trimmed)) {
+    return { isRefusal: true, preview, reason: 'short-non-json-response' };
+  }
+
+  return { isRefusal: false, preview, reason: null };
+}
+
 export interface RunGeminiAnalysisOptions {
   limit?: number;
   headless?: boolean;
@@ -1173,9 +1240,16 @@ async function waitForGeminiResponse(
         const stableElapsedMs = now - stableSince;
         if (stableElapsedMs >= stabilityMs) {
           const jsonComplete = isLikelyCompleteAnalysisJson(snap);
+          const refusalCheck = jsonComplete
+            ? { isRefusal: false, preview: '', reason: null }
+            : detectGeminiRefusalResponse(snap.latestText);
           const maxEffectiveStabilityMs = stabilityMs + INCOMPLETE_JSON_EXTRA_GRACE_MS;
 
-          if (!jsonComplete && stableElapsedMs < maxEffectiveStabilityMs) {
+          if (
+            !jsonComplete &&
+            !refusalCheck.isRefusal &&
+            stableElapsedMs < maxEffectiveStabilityMs
+          ) {
             if (!loggedIncompleteGrace) {
               loggedIncompleteGrace = true;
               log(
@@ -1189,14 +1263,32 @@ async function waitForGeminiResponse(
               );
             }
           } else {
-            log(
-              `Respons Gemini selesai dan stabil (${lastLength} karakter, ${(
-                (now - startedAt) /
-                1000
-              ).toFixed(1)}s).`,
-              'success',
-              { responseLength: lastLength, jsonComplete }
-            );
+            if (refusalCheck.isRefusal) {
+              log(
+                `Respons Gemini stabil (${lastLength} karakter, ${(
+                  (now - startedAt) /
+                  1000
+                ).toFixed(1)}s) tanpa output JSON (terdeteksi non-JSON/${refusalCheck.reason}); melewati grace period +${Math.round(
+                  INCOMPLETE_JSON_EXTRA_GRACE_MS / 1000
+                )}s.`,
+                'warn',
+                {
+                  responseLength: lastLength,
+                  jsonComplete: false,
+                  isRefusal: true,
+                  refusalReason: refusalCheck.reason,
+                }
+              );
+            } else {
+              log(
+                `Respons Gemini selesai dan stabil (${lastLength} karakter, ${(
+                  (now - startedAt) /
+                  1000
+                ).toFixed(1)}s).`,
+                'success',
+                { responseLength: lastLength, jsonComplete }
+              );
+            }
             if (snap.preferredCodeText) {
               return `\`\`\`json\n${snap.preferredCodeText}\n\`\`\``;
             }
@@ -1421,6 +1513,23 @@ export async function runGeminiWebAnalysis(
           stabilityMs,
           log
         );
+
+        const refusalDetection = detectGeminiRefusalResponse(rawResponseText);
+        if (refusalDetection.isRefusal) {
+          const refusalReason = refusalDetection.reason ?? 'explicit-ai-refusal';
+          const refusalMsg = `Gemini Web menolak atau membalas teks non-JSON (${rawResponseText.length.toLocaleString(
+            'id-ID'
+          )} karakter, reason=${refusalReason}): "${refusalDetection.preview}". Saran: turunkan batchSize ke 15–20, cek komentar pending di tab Raw Posts, atau gunakan Mode Fallback Manual / High Thinking.`;
+          log(refusalMsg, 'error', {
+            code: 'GEMINI_REFUSAL',
+            reason: refusalReason,
+            responseLength: rawResponseText.length,
+            responsePreview: refusalDetection.preview,
+            postCount: promptResult.postCount,
+            promptLength: promptResult.prompt.length,
+          });
+          throw new GeminiRefusalError(refusalMsg, refusalDetection.preview, refusalReason);
+        }
 
         log('Mengekstrak, memvalidasi (Zod), dan mengimpor hasil JSON ke SQLite...', 'info');
         let importSummary: ImportAnalysisSummary;

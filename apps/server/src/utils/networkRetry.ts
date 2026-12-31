@@ -1,5 +1,6 @@
 const NON_TRANSIENT_ERROR_NAMES = new Set([
   'GeminiNotLoggedInError',
+  'GeminiRefusalError',
   'SocialNotLoggedInError',
   'AnalysisImportError',
   'ZodError',

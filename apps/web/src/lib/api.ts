@@ -219,6 +219,7 @@ export interface RedditRunInput {
   sort?: RedditSort;
   timeFilter?: RedditTimeFilter;
   maxItems?: number;
+  headless?: boolean;
   skipExisting?: boolean;
   earlyStopOnDuplicates?: boolean;
 }

@@ -34,6 +34,7 @@ export interface RedditScrapeOptions {
   sort?: RedditSort;
   timeFilter?: RedditTimeFilter;
   maxItems?: number;
+  headless?: boolean;
   userAgent?: string;
   existingIds?: ReadonlySet<string>;
   earlyStopDuplicates?: number;
@@ -1734,6 +1735,7 @@ export async function scrapeRedditViaPlaywright(params: {
   pageLimit: number;
   maxPages: number;
   maxItems: number;
+  headless?: boolean;
   baseUrl: string;
   targetDesc: string;
   existingIds?: ReadonlySet<string>;
@@ -1770,16 +1772,16 @@ export async function scrapeRedditViaPlaywright(params: {
     'reddit-playwright',
     async () => {
       const profileDir = getBrowserProfilePath('reddit');
-      const headless = env.PLAYWRIGHT_HEADLESS;
+      const effectiveHeadless = params.headless ?? env.PLAYWRIGHT_HEADLESS;
       log(
-        `[reddit][playwright] Meluncurkan Chromium (headless=${headless}) memakai profil browser-profile/reddit...`,
+        `[reddit][playwright] Meluncurkan Chromium (headless=${effectiveHeadless}) memakai profil browser-profile/reddit...`,
         'info'
       );
 
       let context: BrowserContext | null = null;
       try {
         context = await launchStealthPersistentContext(profileDir, {
-          headless,
+          headless: effectiveHeadless,
           viewport: { width: 1280, height: 850 },
         });
 
@@ -2403,6 +2405,7 @@ export async function scrapeReddit(
       pageLimit,
       maxPages,
       maxItems,
+      headless: options.headless,
       baseUrl,
       targetDesc,
       existingIds: tracker.existingIds,
@@ -2479,6 +2482,7 @@ export async function scrapeReddit(
             pageLimit,
             maxPages,
             maxItems,
+            headless: options.headless,
             baseUrl,
             targetDesc,
             existingIds: tracker.existingIds,
@@ -2579,6 +2583,7 @@ export async function scrapeReddit(
             pageLimit,
             maxPages,
             maxItems,
+            headless: options.headless,
             baseUrl,
             targetDesc,
             existingIds: tracker.existingIds,

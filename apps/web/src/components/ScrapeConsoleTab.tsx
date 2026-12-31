@@ -106,6 +106,7 @@ export function ScrapeConsoleTab({
   const [redditKeywords, setRedditKeywords] = useState('');
   const [redditSort, setRedditSort] = useState<'new' | 'relevance' | 'top' | 'hot' | 'comments'>('new');
   const [redditTime, setRedditTime] = useState<'hour' | 'day' | 'week' | 'month' | 'year' | 'all'>('year');
+  const [redditHeadless, setRedditHeadless] = useState(true);
   const [socialKeyword, setSocialKeyword] = useState('');
   const [threadsSort, setThreadsSort] = useState<ThreadsSort>('recent');
   const [xSort, setXSort] = useState<XSort>('latest');
@@ -277,6 +278,7 @@ export function ScrapeConsoleTab({
                   sort: redditSort,
                   timeFilter: redditTime,
                   maxItems,
+                  headless: redditHeadless,
                   skipExisting,
                   earlyStopOnDuplicates: effectiveEarlyStop,
                 };
@@ -764,6 +766,21 @@ export function ScrapeConsoleTab({
                       <option value="all">Semua</option>
                     </select>
                   </label>
+                </div>
+
+                <div className="rounded-xl border-2 border-[#0B0B0F] bg-[#15151A] px-3 py-2.5">
+                  <NeoToggle
+                    id="reddit-headless"
+                    checked={redditHeadless}
+                    onChange={setRedditHeadless}
+                    label="Headless Playwright"
+                    description={
+                      redditHeadless
+                        ? 'Background (saat fallback browser aktif)'
+                        : 'Tampilkan browser (saat fallback browser aktif)'
+                    }
+                    accent="mint"
+                  />
                 </div>
               </div>
             ) : null}

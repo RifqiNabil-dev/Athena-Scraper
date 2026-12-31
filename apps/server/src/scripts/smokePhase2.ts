@@ -783,12 +783,18 @@ async function run(): Promise<void> {
           pageLimit: 25,
           maxPages: 1,
           maxItems: 5,
+          headless: true,
           baseUrl: pwMockBase,
           targetDesc: 'r/indonesia+indotech',
           log: (message) => {
             pwLogs.push(message);
           },
         });
+
+        assert.ok(
+          pwLogs.some((l) => l.includes('headless=true')),
+          `Expected Playwright launch log to contain headless=true, got: ${pwLogs.join(' | ')}`
+        );
 
         assert.equal(homeHits, 1, `Expected homepage warmup exactly once, got ${homeHits}`);
         assert.equal(combinedUrlHits, 0, `Expected 0 combined + URLs in Playwright, got ${combinedUrlHits}`);
@@ -910,7 +916,7 @@ async function run(): Promise<void> {
           .onConflictDoNothing()
           .run();
 
-        // A. Partial overlap (skipExisting=true): skips top 5, fills maxItems=6 with t3_sd_06..t3_sd_11
+        // A. Partial overlap (skipExisting=true) + headless: boolean accepted by Zod validation on POST /api/jobs/run
         sdPageRequests = 0;
         const partialRes = await fetch(`${baseUrl}/api/jobs/run`, {
           method: 'POST',
@@ -922,6 +928,7 @@ async function run(): Promise<void> {
             sort: 'new',
             timeFilter: 'year',
             maxItems: 6,
+            headless: false,
             skipExisting: true,
           }),
         });

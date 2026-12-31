@@ -83,6 +83,7 @@ const redditRunSchema = z.object({
   sort: z.enum(['relevance', 'hot', 'top', 'new', 'comments']).default('new'),
   timeFilter: z.enum(['hour', 'day', 'week', 'month', 'year', 'all']).default('year'),
   maxItems: z.coerce.number().int().min(1).max(500).default(50),
+  headless: z.boolean().optional(),
   skipExisting: z.boolean().default(true),
   earlyStopOnDuplicates: z.boolean().default(false),
   earlyStopDuplicates: z.coerce.number().int().min(0).max(500).optional(),
@@ -449,6 +450,7 @@ apiRouter.post('/jobs/run', (req, res, next) => {
         sort: data.sort,
         timeFilter: data.timeFilter,
         maxItems: data.maxItems,
+        headless: data.headless,
         skipExisting: data.skipExisting,
         earlyStopOnDuplicates: data.earlyStopOnDuplicates,
         ...(data.earlyStopDuplicates !== undefined
